@@ -11,7 +11,7 @@ DATASET := 600
 DASHBOARD_URL ?= http://127.0.0.1:8090/
 
 .DEFAULT_GOAL := help
-.PHONY: help build up down stream serve status logs web ip-alias ip-alias-remove \
+.PHONY: help setup models build up down stream serve status logs web ip-alias ip-alias-remove \
         train-dataset train-model render-video clean
 
 help:
@@ -24,6 +24,12 @@ help:
 	@echo   make web           Open the dashboard in the browser
 	@echo   make logs          Follow the app + camera logs
 	@echo.
+	@echo   make setup         Install/download everything needed (venv+hf, MediaMTX, video, models, build)
+	@echo   make models        Pull ONNX models from Hugging Face via hf CLI (scripts/models.json / HF_REPO)
+	@echo     make models ARGS="-Name conveyor.onnx -Force"   pull one file and re-download it
+	@echo     make models ARGS="-Status"                      show which model files are present
+	@echo   make setup options: ARGS="-SkipModels -SkipVideo -SkipBuild -Training -Force"
+	@echo.
 	@echo   make build         Build the .NET app
 	@echo   make stream        Start only the fake RTSP camera
 	@echo   make serve         Start only the counting app + dashboard
@@ -35,6 +41,12 @@ help:
 	@echo   make render-video  Re-render data/sample_conveyor.mp4
 	@echo   make clean         Remove build output and runtime state
 	@echo.
+
+setup:
+	$(PS) scripts/dev/setup.ps1 $(ARGS)
+
+models:
+	$(PS) scripts/dev/get-models.ps1 $(ARGS)
 
 build:
 	$(PS) scripts/dev/build.ps1

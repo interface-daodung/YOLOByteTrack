@@ -23,7 +23,29 @@ $configPath = Join-Path $mediamtxDir 'mediamtx.yml'
 $videoPath = Join-Path $Root 'data\sample_conveyor.mp4'
 
 if (-not (Test-Path $videoPath)) {
-    throw "Missing test video: $videoPath (run: node tools/conveyor3d/render.mjs)"
+    $renderer = Join-Path $Root 'tools\conveyor3d\render.mjs'
+    $conveyorDeps = Join-Path $Root 'tools\conveyor3d\node_modules'
+    $node = Get-Command node -ErrorAction SilentlyContinue
+    if ($node -and (Test-Path $renderer) -and (Test-Path $conveyorDeps)) {
+        Write-Step 'Test video missing; rendering data/sample_conveyor.mp4 from the 3D scene (about 2 minutes)'
+        Push-Location (Join-Path $Root 'tools\conveyor3d')
+        try {
+            $oldEap = $ErrorActionPreference
+            $ErrorActionPreference = 'Continue'
+            try {
+                & $node.Source 'render.mjs' 2>&1 | ForEach-Object { Write-Note ("  " + $_.ToString().Trim()) }
+                $code = $LASTEXITCODE
+            } finally {
+                $ErrorActionPreference = $oldEap
+            }
+        } finally {
+            Pop-Location
+        }
+        if ($code -ne 0) { throw "Failed to render test video (exit $code). Run: make setup" }
+    }
+}
+if (-not (Test-Path $videoPath)) {
+    throw "Missing test video: $videoPath (run: make setup  or  node tools/conveyor3d/render.mjs)"
 }
 
 if (-not (Test-Path $configPath)) {

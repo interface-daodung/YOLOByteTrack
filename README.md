@@ -76,7 +76,63 @@ YOLOByteTrack/
 
 ---
 
-## 4. Hướng dẫn nhanh
+## 4. Cài đặt nhanh & tải phụ thuộc (setup)
+
+Sau khi clone (repo không chứa ảnh/dataset/model), chạy một lệnh để tải mọi thứ cần thiết:
+
+```powershell
+.\setup.ps1          # hoặc: make setup
+```
+
+`setup` sẽ:
+
+1. Kiểm tra `.NET 8 SDK`, `Node.js`, `ffmpeg`; thiếu thì tự cài bằng `winget` (bỏ qua bằng `-SkipToolchain`).
+2. Tạo `scripts/.venv` (dùng `uv`/`python`/`winget`) và cài `huggingface_hub` → có lệnh `hf` trong `scripts/.venv\Scripts\hf.exe`.
+3. Chạy `npm ci` trong `tools/conveyor3d` (Three.js + puppeteer-core để render 3D).
+4. Tải **MediaMTX** (`tools/mediamtx/mediamtx.exe`) nếu chưa có.
+5. Render `data/sample_conveyor.mp4` từ scene 3D nếu chưa có (`-SkipVideo` để bỏ qua).
+6. Kéo model ONNX về `models/` bằng `hf download` nếu đã cấu hình repo Hugging Face (xem dưới).
+7. `dotnet build` app (restore NuGet).
+
+Tùy chọn: `.\setup.ps1 -SkipModels -SkipVideo -SkipBuild`, `-Training` (cài thêm
+`scripts/requirements.txt`: ultralytics/onnx cho việc train), `-Force` (tải/render lại từ đầu).
+
+### Model ONNX trên Hugging Face (`hf` CLI)
+
+Model không nằm trong git. Khai báo repo trong `scripts/models.json`:
+
+```json
+{
+  "hfRepo": "your-name/YOLOByteTrack-models",
+  "revision": "main",
+  "localDir": "models",
+  "files": ["yolox_conveyor.onnx", "conveyor.onnx", "conveyor_640.onnx", "yolox_s.onnx", "best.onnx"],
+  "required": ["yolox_conveyor.onnx"]
+}
+```
+
+hoặc đặt biến môi trường `HF_REPO=your-name/YOLOByteTrack-models` (ưu tiên hơn file).
+Repo private thì đăng nhập một lần:
+
+```powershell
+scripts\.venv\Scripts\hf.exe auth login      # hoặc đặt $env:HF_TOKEN
+```
+
+Kéo model khi cần:
+
+```powershell
+make models                            # tải các file còn thiếu trong scripts/models.json
+make models ARGS="-Name yolox_conveyor.onnx"
+make models ARGS="-Status"             # xem file nào đã có / còn thiếu
+make models ARGS="-Force"              # tải lại
+```
+
+`make up` / `start-stream` cũng tự động: thiếu `mediamtx.exe` → tải về; thiếu video → render
+từ scene 3D; thiếu model → gọi `hf download` theo `scripts/models.json`.
+
+---
+
+## 5. Hướng dẫn nhanh
 
 ### Bước 1: Chuyển đổi nguồn đầu vào (`appsettings.json`)
 Chỉnh mục `VideoSource` trong `src/YOLOByteTrack.App/appsettings.json` để chọn nguồn test hoặc chạy thật:
@@ -112,7 +168,7 @@ File `best.onnx` sẽ tự động được xuất vào thư mục `models/`.
 
 ---
 
-## 5. Tiến độ triển khai
+## 6. Tiến độ triển khai
 - [x] Khởi tạo tài liệu `README.md` và kiến trúc dự án
 - [x] Tạo bộ script Python (`scripts/`) để train & export ONNX
 - [x] Khởi tạo Solution C# (.NET 8) & cấu hình `appsettings.json`
@@ -123,7 +179,7 @@ File `best.onnx` sẽ tự động được xuất vào thư mục `models/`.
 
 ---
 
-## 6. Video test tổng hợp (3D, free)
+## 7. Video test tổng hợp (3D, free)
 
 Khi chưa có camera quay băng tải thật, dùng video 3D render sẵn:
 
@@ -143,7 +199,7 @@ Muốn chỉnh tốc độ, mật độ lon, góc camera, màu nhãn… xem `too
 
 ---
 
-## 7. Demo camera Wi-Fi giả + web giám sát (Makefile)
+## 8. Demo camera Wi-Fi giả + web giám sát (Makefile)
 
 Luồng chạy đầy đủ, không cần camera thật:
 
@@ -160,7 +216,7 @@ App C#  (YOLO ONNX → ByteTrack → LineCounter)
 Web dashboard  http://127.0.0.1:8090/   (MJPEG + REST API)
 ```
 
-### 7.1. Chạy nhanh
+### 8.1. Chạy nhanh
 
 ```powershell
 make up        # bật camera giả + app đếm + dashboard, tự mở trình duyệt
@@ -186,7 +242,7 @@ port **554** và **8090** đang trống. MediaMTX được tải tự động, k
 > `X-YOLOByteTrack-Dashboard: 1` để phân biệt. Đổi cổng khi cần:
 > `make up DASHBOARD_URL=http://127.0.0.1:9000/`
 
-### 7.2. Địa chỉ camera "Wi-Fi"
+### 8.2. Địa chỉ camera "Wi-Fi"
 
 | Địa chỉ | Ghi chú |
 | --- | --- |
@@ -206,7 +262,7 @@ Sau khi thêm alias, URL `rtsp://admin:123456@192.168.1.100:554/stream` hoạt �
 với mọi client (VLC, ffplay, app C#, đầu ghi…). MediaMTX bắt buộc đăng nhập
 `admin` / `123456` khi đọc luồng, giống camera IP thật; ffmpeg đẩy luồng vào thì không cần mật khẩu.
 
-### 7.3. Web dashboard
+### 8.3. Web dashboard
 
 | Endpoint | Mô tả |
 | --- | --- |
@@ -262,7 +318,7 @@ make serve DASHBOARD_URL=http://0.0.0.0:8090/
 # rồi mở http://<IP-may-chay>:8090/
 ```
 
-### 7.4. Cấu hình khi chạy
+### 8.4. Cấu hình khi chạy
 
 `make serve` truyền cấu hình qua biến môi trường (app đọc bằng
 `AddEnvironmentVariables()`), không cần sửa `appsettings.json`:
@@ -289,7 +345,7 @@ src\YOLOByteTrack.App\bin\Debug\net8.0\YOLOByteTrack.App.exe --web
 App tự chọn `models/conveyor.onnx` nếu có, ngược lại dùng `models/best.onnx`. Nếu app
 chết khi chạy ẩn, xem thêm `crash.log` cạnh file exe.
 
-### 7.5. Model riêng cho băng tải 3D
+### 8.5. Model riêng cho băng tải 3D
 
 `models/best.onnx` (COCO) nhận lon rất kém. Repo có pipeline sinh dataset và
 fine-tune ngay trên scene 3D:
@@ -307,7 +363,7 @@ chỉnh `Device=0` trong `scripts/dev/train-model.ps1`.
 Model `models/conveyor.onnx` trong repo được train 1 epoch trên 540 ảnh (mAP50 = 0.947)
 — đủ tốt cho video demo: mọi lon được nhận với confidence ~100%.
 
-### 7.6. Đếm chính xác: những gì đã xử lý
+### 8.6. Đếm chính xác: những gì đã xử lý
 
 Video demo có đúng **7 lon đi qua vạch mỗi 10 giây** (0.70 lon/giây). Để con số trên
 dashboard khớp với thực tế, ba chỗ sau đã được xử lý:
@@ -320,7 +376,7 @@ dashboard khớp với thực tế, ba chỗ sau đã được xử lý:
 
 Kết quả đo trên máy CPU (i7-11800H, 8 FPS): **0.70 lon/giây**, trùng ground truth.
 
-### 7.7. Hỗ trợ YOLOX-S (Apache 2.0)
+### 8.7. Hỗ trợ YOLOX-S (Apache 2.0)
 
 `YoloOnnxDetector` hỗ trợ cả YOLOv8/YOLO11 (Ultralytics) và YOLOX (Megvii) qua
 `Model:Format` (`auto` mặc định). Với YOLOX, detector tự dùng tiền xử lý BGR thô

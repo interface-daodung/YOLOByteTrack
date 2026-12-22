@@ -1,12 +1,19 @@
 # Download the MediaMTX RTSP server (Windows amd64) into tools/mediamtx if missing.
+param(
+    [switch]$Force
+)
+
 . "$PSScriptRoot\_common.ps1"
 
 $targetDir = Join-Path $Root 'tools\mediamtx'
 $exePath = Join-Path $targetDir 'mediamtx.exe'
 
-if (Test-Path $exePath) {
+if ((Test-Path $exePath) -and -not $Force) {
     Write-Note "MediaMTX already present: $exePath"
     return
+}
+if ($Force -and (Test-Path $exePath)) {
+    Remove-Item $exePath -Force -ErrorAction SilentlyContinue
 }
 
 if (-not (Test-Path $targetDir)) { New-Item -ItemType Directory -Force -Path $targetDir | Out-Null }

@@ -55,7 +55,28 @@ if (-not $Model) {
 }
 
 if (-not (Test-Path $Model)) {
-    throw "ONNX model not found: $Model"
+    # Pull the missing model on demand from Hugging Face (hf CLI), if configured.
+    $modelName = Split-Path $Model -Leaf
+    $siblings = @('yolox_conveyor.onnx', 'conveyor.onnx', 'conveyor_640.onnx', 'yolox_s.onnx', 'best.onnx')
+    $wanted = @($modelName)
+    if ($siblings -contains $modelName) {
+        # start-serve picks the highest-priority available model, so fetch the preferred one(s).
+        $wanted = @('yolox_conveyor.onnx')
+    }
+    Write-Warn "ONNX model not found ($modelName). Trying to pull it from Hugging Face via hf CLI..."
+    try {
+        & "$PSScriptRoot\get-models.ps1" -Name $wanted
+    } catch {
+        Write-Warn $_.Exception.Message
+    }
+    if (-not (Test-Path $Model)) {
+        $pick = Get-ChildItem (Join-Path $Root 'models') -Filter '*.onnx' -ErrorAction SilentlyContinue |
+            Sort-Object @{ Expression = { if ($_.Name -eq 'yolox_conveyor.onnx') { 0 } elseif ($_.Name -eq 'conveyor.onnx') { 1 } else { 2 } } }
+        if ($pick) { $Model = $pick[0].FullName }
+    }
+    if (-not (Test-Path $Model)) {
+        throw "ONNX model not found: $Model. Run 'make setup' (configures Hugging Face repo in scripts/models.json) or put the .onnx file into models/."
+    }
 }
 
 # Riêng YOLOX-S COCO pretrained nhận lon yếu nên cần ngưỡng thấp hơn.
