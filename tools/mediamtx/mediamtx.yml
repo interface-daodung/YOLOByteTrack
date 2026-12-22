@@ -1,0 +1,47 @@
+###############################################
+# MediaMTX - RTSP server giả lập camera Wi-Fi
+#
+# - Cổng RTSP: 554
+# - Path:      /stream   (=> rtsp://<host>:554/stream)
+# - Publish:   ai cũng được (chỉ dùng nội bộ, ffmpeg đẩy video vào)
+# - Read:      bắt buộc user "admin" / pass "123456" (giống camera IP thật)
+###############################################
+
+logLevel: info
+logDestinations: [stdout]
+
+# Chỉ bật RTSP, tắt hết giao thức khác cho nhẹ
+rtsp: yes
+rtspAddress: :554
+rtspTransports: [tcp]
+rtspEncryption: "no"
+
+rtmp: no
+hls: no
+webrtc: no
+srt: no
+moq: no
+api: no
+metrics: no
+pprof: no
+playback: no
+
+paths:
+  stream:
+    source: publisher
+
+authMethod: internal
+authInternalUsers:
+  # Cho phép ffmpeg đẩy luồng vào không cần mật khẩu
+  - user: any
+    pass:
+    ips: []
+    permissions:
+      - action: publish
+
+  # Client đọc luồng (app, VLC, ffplay...) phải đăng nhập
+  - user: admin
+    pass: "123456"
+    ips: []
+    permissions:
+      - action: read

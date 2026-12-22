@@ -1,0 +1,37 @@
+# ---- Build output (.NET) ----
+**/bin/
+**/obj/
+*.user
+
+# ---- Python ----
+.venv/
+**/__pycache__/
+*.pyc
+
+# ---- Node ----
+node_modules/
+
+# ---- Runtime / demo artifacts ----
+.run/
+data/
+scripts/runs/
+*.log
+crash.log
+products.csv
+rtsp-source.json
+
+# ---- Model weights (stored outside the repo) ----
+/models/
+*.onnx
+*.pt
+*.pth
+
+# ---- Downloaded binaries / generated certs ----
+tools/mediamtx/mediamtx.exe
+tools/mediamtx/auto.crt
+tools/mediamtx/auto.key
+
+# ---- Generated media (video/ảnh render từ scene 3D) ----
+*.mp4
+assets/preview.png
+tools/YOLOX/assets/

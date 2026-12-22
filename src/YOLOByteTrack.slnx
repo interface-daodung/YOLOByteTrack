@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="YOLOByteTrack.App/YOLOByteTrack.App.csproj" />
+  <Project Path="YOLOByteTrack.Tests/YOLOByteTrack.Tests.csproj" />
+</Solution>

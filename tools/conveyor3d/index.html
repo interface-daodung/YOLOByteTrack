@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Conveyor 3D - synthetic video renderer</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #000; overflow: hidden; }
+    canvas { display: block; width: 1280px; height: 720px; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "./node_modules/three/build/three.module.js",
+        "three/addons/": "./node_modules/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="c" width="1280" height="720"></canvas>
+  <script type="module">
+    import { init } from './scene.js';
+
+    const app = await init(document.getElementById('c'));
+    window.__SCENE = { fps: app.fps, duration: app.duration, frames: app.frames };
+    window.__renderAt = (t) => {
+      app.renderAt(t);
+      return app.canvas.toDataURL('image/png').split(',')[1];
+    };
+    window.__exportCanGLB = () => app.exportCanGLB();
+    window.__truth = (t) => app.truth(t);
+    window.__datasetFrame = (seed) => {
+      const boxes = app.datasetFrame(seed);
+      const jpg = app.canvas.toDataURL('image/jpeg', 0.92).split(',')[1];
+      return { jpg, boxes };
+    };
+    window.__ready = true;
+  </script>
+</body>
+</html>
