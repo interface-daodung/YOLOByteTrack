@@ -20,6 +20,9 @@ public sealed class ByteTracker
     private int _frameId;
     private int _nextTrackId = 1;
 
+    /// <summary>Tổng số TrackId đã được sinh ra kể từ lần Reset gần nhất (chỉ số đo nhảy ID / đếm trùng).</summary>
+    public int TotalIdsCreated => Math.Max(0, _nextTrackId - 1);
+
     public ByteTracker(TrackerSettings settings)
     {
         _highThreshold = settings.HighThreshold;
@@ -28,9 +31,19 @@ public sealed class ByteTracker
         _maxTimeLost = settings.MaxTimeLost;
     }
 
-    public List<STrack> Update(IReadOnlyList<DetectionResult> detections)
+    /// <summary>Đặt lại toàn bộ trạng thái track (khi Reset bộ đếm hoặc đổi chế độ Video/RTSP).</summary>
+    public void Reset()
     {
-        _frameId++;
+        _trackedTracks.Clear();
+        _lostTracks.Clear();
+        _frameId = 0;
+        _nextTrackId = 1;
+    }
+
+    public List<STrack> Update(IReadOnlyList<DetectionResult> detections, int frameStep = 1)
+    {
+        int step = Math.Clamp(frameStep, 1, 10);
+        _frameId += step;
 
         var highDets = new List<DetectionResult>();
         var lowDets = new List<DetectionResult>();
@@ -53,7 +66,7 @@ public sealed class ByteTracker
 
         foreach (var track in trackPool)
         {
-            track.Predict();
+            track.Predict(step);
         }
 
         // Vòng 1: Khớp các track hiện có với High-confidence detections
@@ -66,7 +79,7 @@ public sealed class ByteTracker
         var leftoverTracks = unmatchedTracks1.Select(i => trackPool[i]).ToList();
         var leftoverDets = unmatchedHighDets.Select(i => highDets[i]).ToList();
         var (matchedByDist, leftoverTracksUnmatched, leftoverDetsUnmatched) =
-            AssociateByCenterDistance(leftoverTracks, leftoverDets);
+            AssociateByCenterDistance(leftoverTracks, leftoverDets, step);
 
         var pairs1 = new List<(STrack Track, DetectionResult Det)>();
         foreach (var (trackIdx, detIdx) in matched1)
@@ -191,7 +204,7 @@ public sealed class ByteTracker
     }
 
     private static (List<(int TrackIdx, int DetIdx)> Matched, List<int> UnmatchedTracks, List<int> UnmatchedDets)
-        AssociateByCenterDistance(IReadOnlyList<STrack> tracks, IReadOnlyList<DetectionResult> detections)
+        AssociateByCenterDistance(IReadOnlyList<STrack> tracks, IReadOnlyList<DetectionResult> detections, int frameStep = 1)
     {
         var matched = new List<(int, int)>();
         if (tracks.Count == 0 || detections.Count == 0)
@@ -207,21 +220,31 @@ public sealed class ByteTracker
         {
             var a = tracks[t].BoundingBox;
             var ac = tracks[t].Center;
-            float tolerance = Math.Max(a.Width, a.Height) * 0.9f;
+            // Siết ngưỡng khoảng cách cho Track đang hoạt động (0.65) và nới nhẹ cho Lost track (0.78)
+            // + bù nhẹ theo số frame skip (RT-skip) để chống đứt ID khi rớt frame mà vẫn bắt buộc cùng lớp.
+            float skipBonus = Math.Min(0.28f, (Math.Clamp(frameStep, 1, 10) - 1) * 0.05f);
+            float mult = (tracks[t].State == TrackState.Lost ? 0.78f : 0.65f) + skipBonus;
+            float tolerance = Math.Max(a.Width, a.Height) * mult;
 
             for (int d = 0; d < detections.Count; d++)
             {
+                if (tracks[t].ClassId != detections[d].ClassId
+                    && tracks[t].VotedClassId != detections[d].ClassId)
+                {
+                    continue;
+                }
+
                 var b = detections[d].BoundingBox;
                 if (b.Width <= 0f || b.Height <= 0f)
                 {
                     continue;
                 }
 
-                // Kích thước phải tương đồng, tránh gán nhầm 2 lon khác nhau.
+                // Kích thước phải tương đồng, tránh gán nhầm 2 linh kiện khác cỡ.
                 float sizeRatio = Math.Min(
                     (a.Width * a.Height) / Math.Max(1f, b.Width * b.Height),
                     (b.Width * b.Height) / Math.Max(1f, a.Width * a.Height));
-                if (sizeRatio < 0.55f)
+                if (sizeRatio < 0.65f)
                 {
                     continue;
                 }

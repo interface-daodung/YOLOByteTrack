@@ -118,12 +118,31 @@ $env:Dashboard__PreviewWidth = '960'
 $env:Dashboard__JpegQuality = '72'
 $env:Model__OnnxPath = (Resolve-Path $Model).Path
 $env:Model__ConfidenceThreshold = [string]::Format([Globalization.CultureInfo]::InvariantCulture, '{0}', $Confidence)
-$env:Model__MinAspectRatio = '0.8'
+# Tắt lọc dáng dọc (0.8 cũ từ bài toán lon đứng sẽ xoá nhầm FENDER_FRONT và COVER_HANDLE_FRONT nằm ngang).
+$env:Model__MinAspectRatio = '0'
 $env:Model__MaxAreaRatio = '0.2'
 # Dẹp box "ma" lồng trong lon / bao trùm cả cụm lon (NMS thường không bỏ được vì IoU thấp).
 $env:Model__ContainmentSuppressionRatio = '0.85'
 $env:Model__ContainmentMinGrowth = '1.5'
 $env:Counter__LogCsvPath = $logPath
+
+# Tự động suy ra chiều băng chuyền trên màn hình từ camera.json:
+# Trong scene.js, rack chuyển động theo +X.
+# - Cam đặt ở Z < 0 nhìn về (0, y, 0) => vật chạy PHẢI -> TRÁI (RightToLeft).
+# - Cam đặt ở Z >= 0 nhìn về (0, y, 0) => vật chạy TRÁI -> PHẢI (LeftToRight).
+$camCfgPath = Join-Path $Root 'tools\paintline3d\camera.json'
+if (Test-Path $camCfgPath) {
+    try {
+        $camCfg = Get-Content $camCfgPath -Raw | ConvertFrom-Json
+        if ($camCfg.pos -and $camCfg.pos.Count -ge 3) {
+            $camZ = [double]$camCfg.pos[2]
+            $env:Counter__Direction = if ($camZ -lt 0) { 'RightToLeft' } else { 'LeftToRight' }
+            Write-Note "Direction (from camera.json z=$camZ): $($env:Counter__Direction)"
+        }
+    } catch {
+        Write-Warn "Could not parse camera.json for Counter__Direction: $($_.Exception.Message)"
+    }
+}
 
 $serveLog = Join-Path $LogDir 'app.log'
 $serveErr = Join-Path $LogDir 'app.err.log'

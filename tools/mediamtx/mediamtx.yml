@@ -29,6 +29,10 @@ playback: no
 paths:
   stream:
     source: publisher
+  front_line:
+    source: publisher
+  front_line_close:
+    source: publisher
 
 authMethod: internal
 authInternalUsers:

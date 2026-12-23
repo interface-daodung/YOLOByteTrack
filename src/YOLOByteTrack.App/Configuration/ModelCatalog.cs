@@ -176,6 +176,102 @@ public static class ModelCatalog
         }
     }
 
+    /// <summary>Tìm file models/model.json bằng cách duyệt từ thư mục chạy/exe ngược lên thư mục gốc repo.</summary>
+    public static string? FindCatalogJson(params string?[] startDirs)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var start in startDirs)
+        {
+            if (string.IsNullOrWhiteSpace(start))
+            {
+                continue;
+            }
+
+            DirectoryInfo? dir;
+            try
+            {
+                dir = new DirectoryInfo(Path.GetFullPath(start));
+            }
+            catch
+            {
+                continue;
+            }
+
+            for (int depth = 0; depth < 8 && dir is not null; depth++, dir = dir.Parent)
+            {
+                if (!seen.Add(dir.FullName))
+                {
+                    continue;
+                }
+
+                var candidate = Path.Combine(dir.FullName, "models", "model.json");
+                if (File.Exists(candidate))
+                {
+                    return candidate;
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /// <summary>Đọc danh sách model từ file JSON (ví dụ models/model.json) nếu tồn tại, tự động phân giải đường dẫn tương đối.</summary>
+    public static IReadOnlyList<ModelCatalogEntry> LoadFromJsonFile(string? jsonPath)
+    {
+        if (string.IsNullOrWhiteSpace(jsonPath) || !File.Exists(jsonPath))
+        {
+            return [];
+        }
+
+        try
+        {
+            var fullJsonPath = Path.GetFullPath(jsonPath);
+            var jsonDir = Path.GetDirectoryName(fullJsonPath) ?? string.Empty;
+            var repoRoot = Directory.GetParent(jsonDir)?.FullName ?? jsonDir;
+
+            var json = File.ReadAllText(fullJsonPath);
+            var rawEntries = System.Text.Json.JsonSerializer.Deserialize<List<ModelCatalogEntry>>(
+                json,
+                new System.Text.Json.JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true,
+                    ReadCommentHandling = System.Text.Json.JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true,
+                });
+            if (rawEntries is null)
+            {
+                return [];
+            }
+
+            foreach (var entry in rawEntries)
+            {
+                if (entry is null || string.IsNullOrWhiteSpace(entry.Path) || Path.IsPathRooted(entry.Path))
+                {
+                    continue;
+                }
+
+                var p = entry.Path.Trim();
+                var inJsonDir = Path.GetFullPath(Path.Combine(jsonDir, p));
+                var inRepoRoot = Path.GetFullPath(Path.Combine(repoRoot, p));
+                if (File.Exists(inJsonDir))
+                {
+                    entry.Path = inJsonDir;
+                }
+                else if (File.Exists(inRepoRoot))
+                {
+                    entry.Path = inRepoRoot;
+                }
+            }
+
+            return Normalize(rawEntries);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[WARN] Không đọc được {jsonPath}: {ex.Message}");
+            return [];
+        }
+    }
+
     private static bool SamePath(string a, string b)
     {
         try

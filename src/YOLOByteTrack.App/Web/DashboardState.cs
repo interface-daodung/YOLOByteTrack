@@ -18,6 +18,31 @@ public sealed class DashboardSnapshot
     public string? RtspUrl { get; init; }
     public string ModelId { get; init; } = "-";
     public string ModelName { get; init; } = "-";
+    public string Mode { get; init; } = "rtsp";
+    public long FrameIdx { get; init; }
+    public long TotalFrames { get; init; }
+    public long LoopCount { get; init; } = 1;
+    public double SimTimeSec { get; init; }
+    public double VideoFps { get; init; }
+    public bool RealTimePacing { get; init; }
+    public long ProcessedFrames { get; init; }
+    public long SkippedFrames { get; init; }
+    public double SkipPct { get; init; }
+    public double AvgInferMs { get; init; }
+    public double ConveyorElapsedSec { get; init; }
+    public string Direction { get; init; } = "-";
+    public int Cam1Total { get; init; }
+    public int Cam2Total { get; init; }
+    public int FusionTotal { get; init; }
+    public int Cam1Ids { get; init; }
+    public int Cam2Ids { get; init; }
+    public int Cam2ActiveTracks { get; init; }
+    public Dictionary<string, int> Cam1ByClass { get; init; } = [];
+    public Dictionary<string, int> Cam2ByClass { get; init; } = [];
+    public Dictionary<string, int> FusionByClass { get; init; } = [];
+    public int GroundTruth { get; init; }
+    public int GroundTruthClusters { get; init; }
+    public Dictionary<string, int> GroundTruthByClass { get; init; } = [];
     public bool Connected { get; init; }
     /// <summary>Camera còn sống: vừa có khung hình mới và không bị ping thất bại kéo dài.</summary>
     public bool CameraOnline { get; init; }
@@ -45,9 +70,37 @@ public sealed class DashboardState
 
     private byte[]? _jpeg;
     private long _sequence;
+    private byte[]? _cam2Jpeg;
+    private long _cam2Sequence;
+    private int _cam1Viewers;
+    private int _cam2Viewers;
+    private int _cam1Total;
+    private int _cam2Total;
+    private int _fusionTotal;
+    private int _cam1Ids;
+    private int _cam2Ids;
+    private int _cam2ActiveTracks;
+    private Dictionary<string, int> _cam1ByClass = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, int> _cam2ByClass = new(StringComparer.OrdinalIgnoreCase);
+    private Dictionary<string, int> _fusionByClass = new(StringComparer.OrdinalIgnoreCase);
+    private int _groundTruth;
+    private int _groundTruthClusters;
+    private Dictionary<string, int> _groundTruthByClass = new(StringComparer.OrdinalIgnoreCase);
     private string _source = "-";
     private string _sourceType = "-";
     private string? _rtspUrl;
+    private string _mode = "rtsp";
+    private long _frameIdx;
+    private long _totalFrames;
+    private long _loopCount = 1;
+    private double _simTimeSec;
+    private double _videoFps;
+    private bool _realTimePacing = true;
+    private long _processedFrames;
+    private long _skippedFrames;
+    private double _avgInferMs;
+    private double _conveyorElapsedSec;
+    private string _direction = "-";
     private DateTime _startedAt = DateTime.Now;
     private DateTime? _lastFrameAt;
     private double _fps;
@@ -106,6 +159,133 @@ public sealed class DashboardState
         }
     }
 
+    public void SetMode(string mode, string direction)
+    {
+        lock (_gate)
+        {
+            _mode = mode;
+            _direction = direction;
+            if (!string.Equals(mode, "video", StringComparison.OrdinalIgnoreCase))
+            {
+                _frameIdx = 0;
+                _totalFrames = 0;
+                _loopCount = 1;
+                _simTimeSec = 0;
+                _videoFps = 0;
+            }
+        }
+    }
+
+    public void SetLoopProgress(long frameIdx, long totalFrames, long loopCount, double simTimeSec, double videoFps)
+    {
+        lock (_gate)
+        {
+            _frameIdx = frameIdx;
+            _totalFrames = totalFrames;
+            _loopCount = loopCount;
+            _simTimeSec = simTimeSec;
+            _videoFps = videoFps;
+        }
+    }
+
+    public void SetPacingMetrics(bool realTimePacing, long processedFrames, long skippedFrames, double avgInferMs, double conveyorElapsedSec)
+    {
+        lock (_gate)
+        {
+            _realTimePacing = realTimePacing;
+            _processedFrames = processedFrames;
+            _skippedFrames = skippedFrames;
+            _avgInferMs = avgInferMs;
+            _conveyorElapsedSec = conveyorElapsedSec;
+        }
+    }
+
+    public bool HasCam1Viewers => Volatile.Read(ref _cam1Viewers) > 0;
+    public bool HasCam2Viewers => Volatile.Read(ref _cam2Viewers) > 0;
+
+    public void EnterCam1Viewer() => Interlocked.Increment(ref _cam1Viewers);
+    public void ExitCam1Viewer() => Interlocked.Decrement(ref _cam1Viewers);
+    public void EnterCam2Viewer() => Interlocked.Increment(ref _cam2Viewers);
+    public void ExitCam2Viewer() => Interlocked.Decrement(ref _cam2Viewers);
+
+    public void SetGroundTruth(int groundTruth, int clusters, Dictionary<string, int>? byClass)
+    {
+        lock (_gate)
+        {
+            _groundTruth = groundTruth;
+            _groundTruthClusters = clusters;
+            if (byClass is not null)
+            {
+                _groundTruthByClass = new Dictionary<string, int>(byClass, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+    }
+
+    public void SetDualCamMetrics(
+        int cam1Total,
+        int cam2Total,
+        int fusionTotal,
+        int cam1Ids,
+        int cam2Ids,
+        int cam2ActiveTracks,
+        Dictionary<string, int>? cam1ByClass = null,
+        Dictionary<string, int>? cam2ByClass = null,
+        Dictionary<string, int>? fusionByClass = null)
+    {
+        lock (_gate)
+        {
+            _cam1Total = cam1Total;
+            _cam2Total = cam2Total;
+            _fusionTotal = fusionTotal;
+            _cam1Ids = cam1Ids;
+            _cam2Ids = cam2Ids;
+            _cam2ActiveTracks = cam2ActiveTracks;
+            if (cam1ByClass is not null) _cam1ByClass = new Dictionary<string, int>(cam1ByClass, StringComparer.OrdinalIgnoreCase);
+            if (cam2ByClass is not null) _cam2ByClass = new Dictionary<string, int>(cam2ByClass, StringComparer.OrdinalIgnoreCase);
+            if (fusionByClass is not null) _fusionByClass = new Dictionary<string, int>(fusionByClass, StringComparer.OrdinalIgnoreCase);
+        }
+    }
+
+    public void PublishCam2Frame(byte[]? jpeg)
+    {
+        if (jpeg is null) return;
+        lock (_gate)
+        {
+            _cam2Jpeg = jpeg;
+            _cam2Sequence++;
+            Monitor.PulseAll(_gate);
+        }
+    }
+
+    public (byte[]? Jpeg, long Sequence) WaitForCam2Jpeg(long lastSequence, int timeoutMs, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (_cam2Sequence != lastSequence)
+            {
+                return (_cam2Jpeg, _cam2Sequence);
+            }
+
+            long deadline = Environment.TickCount64 + timeoutMs;
+            while (!ct.IsCancellationRequested)
+            {
+                long remaining = deadline - Environment.TickCount64;
+                if (remaining <= 0)
+                {
+                    break;
+                }
+
+                Monitor.Wait(_gate, (int)Math.Min(remaining, 250));
+                if (_cam2Sequence != lastSequence)
+                {
+                    return (_cam2Jpeg, _cam2Sequence);
+                }
+            }
+
+            return (null, _cam2Sequence);
+        }
+    }
+
     /// <summary>Đặt lại số đếm và thời điểm bắt đầu (nút Reset trên dashboard).</summary>
     public void Reset()
     {
@@ -119,6 +299,25 @@ public sealed class DashboardState
             _startedAt = DateTime.Now;
             _fps = 0;
             _activeTracks = 0;
+            _frameIdx = 0;
+            _loopCount = 1;
+            _simTimeSec = 0;
+            _processedFrames = 0;
+            _skippedFrames = 0;
+            _avgInferMs = 0;
+            _conveyorElapsedSec = 0;
+            _cam1Total = 0;
+            _cam2Total = 0;
+            _fusionTotal = 0;
+            _cam1Ids = 0;
+            _cam2Ids = 0;
+            _cam2ActiveTracks = 0;
+            _cam1ByClass.Clear();
+            _cam2ByClass.Clear();
+            _fusionByClass.Clear();
+            _groundTruth = 0;
+            _groundTruthClusters = 0;
+            _groundTruthByClass.Clear();
         }
     }
 
@@ -226,6 +425,33 @@ public sealed class DashboardState
                 RtspUrl = _rtspUrl,
                 ModelId = _modelId,
                 ModelName = _modelName,
+                Mode = _mode,
+                FrameIdx = _frameIdx,
+                TotalFrames = _totalFrames,
+                LoopCount = _loopCount,
+                SimTimeSec = Math.Round(_simTimeSec, 2),
+                VideoFps = Math.Round(_videoFps, 2),
+                RealTimePacing = _realTimePacing,
+                ProcessedFrames = _processedFrames,
+                SkippedFrames = _skippedFrames,
+                SkipPct = (_processedFrames + _skippedFrames) > 0
+                    ? Math.Round(_skippedFrames * 100.0 / (_processedFrames + _skippedFrames), 1)
+                    : 0.0,
+                AvgInferMs = Math.Round(_avgInferMs, 1),
+                ConveyorElapsedSec = Math.Round(_conveyorElapsedSec, 1),
+                Direction = _direction,
+                Cam1Total = _cam1Total,
+                Cam2Total = _cam2Total,
+                FusionTotal = _fusionTotal,
+                Cam1Ids = _cam1Ids,
+                Cam2Ids = _cam2Ids,
+                Cam2ActiveTracks = _cam2ActiveTracks,
+                Cam1ByClass = new Dictionary<string, int>(_cam1ByClass),
+                Cam2ByClass = new Dictionary<string, int>(_cam2ByClass),
+                FusionByClass = new Dictionary<string, int>(_fusionByClass),
+                GroundTruth = _groundTruth,
+                GroundTruthClusters = _groundTruthClusters,
+                GroundTruthByClass = new Dictionary<string, int>(_groundTruthByClass),
                 Connected = connected,
                 CameraOnline = cameraOnline,
                 PingOk = _pingOk,

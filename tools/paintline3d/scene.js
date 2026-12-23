@@ -58,16 +58,16 @@ const LINE_LEN = WRAP + 8; // ray + nhà xưởng dài hơn 1 vòng để rack k
 
 export const CAMERA_PRESETS = {
   front_line: {
-    label: 'Chính diện dây chuyền (mẫu trực diện - model detect tốt nhất)',
-    pos: [0, 1.56, 2.75],
+    label: 'Chính diện dây chuyền (Cam 1 tối ưu đối xứng)',
+    pos: [-0.30, 2.15, -1.75],
     target: [0, 1.54, 0],
-    fov: 42,
+    fov: 44,
   },
   front_line_close: {
-    label: 'Chính diện cận cảnh (1 chùm 4 linh kiện)',
-    pos: [0, 1.58, 1.9],
-    target: [0, 1.58, 0],
-    fov: 42,
+    label: 'Chính diện đối diện (Cam 2 tối ưu đối xứng)',
+    pos: [0.30, 2.15, 1.75],
+    target: [0, 1.54, 0],
+    fov: 44,
   },
   front_line_back: {
     label: 'Chính diện hướng đối diện (nhìn từ phía sau dây chuyền)',

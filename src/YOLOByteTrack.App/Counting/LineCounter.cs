@@ -15,27 +15,50 @@ public sealed record CountEvent(
 /// </summary>
 public sealed class LineCounter
 {
-    // Hai lần cắt vạch gần nhau (cùng thời điểm + cùng vị trí dọc theo vạch) được coi là
-    // cùng một sản phẩm bị tách track, tránh đếm trùng khi tracker đổi ID.
-    private static readonly TimeSpan DuplicateWindow = TimeSpan.FromMilliseconds(1200);
-    private const float DuplicateDistanceRatio = 0.08f;
+    // Hai lần cắt vạch cực gần nhau (cùng lớp + gần như trùng hệt tọa độ dọc theo vạch trong thời gian rất ngắn)
+    // được coi là một đối tượng bị nhảy TrackId ngay trên vạch.
+    // Lưu ý: trên chùm treo 4 linh kiện cùng tầng (cùng độ cao Y), khoảng cách Y giữa các linh kiện có thể chỉ ~9-12px,
+    // nên không được để DuplicateDistanceRatio quá lớn (0.025f = 18px cũ sẽ nuốt mất linh kiện hợp lệ!).
+    private static readonly TimeSpan DuplicateWindow = TimeSpan.FromMilliseconds(100);
+    private const float DuplicateDistanceRatio = 0.008f;
 
     private readonly CounterSettings _settings;
     private readonly object _gate = new();
+    private string _direction;
     private readonly Dictionary<int, Point2f> _previousCenters = [];
     private readonly HashSet<int> _countedIds = [];
     private readonly Dictionary<string, int> _countsByClass = [];
-    private readonly List<(DateTime Time, float Along)> _recentCrossings = [];
+    private readonly List<(double TimeSec, float Along, string ClassName, int TrackId)> _recentCrossings = [];
 
     public int TotalCount { get; private set; }
+    public string Direction
+    {
+        get { lock (_gate) { return _direction; } }
+    }
     public IReadOnlyDictionary<string, int> CountsByClass => _countsByClass;
 
     public LineCounter(CounterSettings settings)
     {
         _settings = settings;
+        _direction = settings.Direction;
     }
 
-    public List<CountEvent> Update(IReadOnlyList<STrack> tracks, int frameWidth, int frameHeight)
+    public void SetDirection(string direction)
+    {
+        if (string.IsNullOrWhiteSpace(direction)) return;
+        lock (_gate)
+        {
+            _direction = direction.Trim();
+            _settings.Direction = _direction;
+        }
+    }
+
+    public List<CountEvent> Update(
+        IReadOnlyList<STrack> tracks,
+        int frameWidth,
+        int frameHeight,
+        long frameIdx = -1,
+        double videoFps = 30.0)
     {
         lock (_gate)
         {
@@ -44,6 +67,12 @@ public sealed class LineCounter
             float linePos = isVertical
                 ? (float)(frameWidth * _settings.LinePositionRatio)
                 : (float)(frameHeight * _settings.LinePositionRatio);
+            double nowWallSec = (DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds;
+            double simNowSec = frameIdx >= 0 && videoFps > 0.1
+                ? frameIdx / videoFps
+                : nowWallSec;
+            double dupWindowSec = DuplicateWindow.TotalSeconds;
+            var activeIds = tracks.Select(t => t.TrackId).ToHashSet();
 
             foreach (var track in tracks)
             {
@@ -52,25 +81,33 @@ public sealed class LineCounter
                     !_countedIds.Contains(track.TrackId))
                 {
                     bool crossed = isVertical
-                        ? CheckCrossed(prevCenter.X, currentCenter.X, linePos, _settings.Direction, isVertical: true)
-                        : CheckCrossed(prevCenter.Y, currentCenter.Y, linePos, _settings.Direction, isVertical: false);
+                        ? CheckCrossed(prevCenter.X, currentCenter.X, linePos, _direction, isVertical: true)
+                        : CheckCrossed(prevCenter.Y, currentCenter.Y, linePos, _direction, isVertical: false);
 
                     if (crossed)
                     {
                         var now = DateTime.Now;
+                        string votedClass = string.IsNullOrWhiteSpace(track.VotedClassName)
+                            ? track.ClassName
+                            : track.VotedClassName;
                         float along = isVertical ? currentCenter.Y : currentCenter.X;
                         float maxDistance = (isVertical ? frameHeight : frameWidth) * DuplicateDistanceRatio;
 
-                        _recentCrossings.RemoveAll(entry => now - entry.Time > DuplicateWindow);
-                        bool duplicate = _recentCrossings.Any(entry => Math.Abs(entry.Along - along) <= maxDistance);
+                        _recentCrossings.RemoveAll(entry => simNowSec - entry.TimeSec > dupWindowSec);
+                        // Chỉ coi là nhảy TrackId (trùng) khi track vừa cắt trước đó KHÔNG CÒN xuất hiện trong frame hiện tại.
+                        // Nếu 2 track cùng tồn tại song song trong cùng frame thì chắc chắn là 2 linh kiện khác nhau dù Y sát nhau 1-3px!
+                        bool duplicate = _recentCrossings.Any(entry =>
+                            !activeIds.Contains(entry.TrackId) &&
+                            string.Equals(entry.ClassName, votedClass, StringComparison.OrdinalIgnoreCase) &&
+                            Math.Abs(entry.Along - along) <= maxDistance);
 
                         _countedIds.Add(track.TrackId);
                         if (!duplicate)
                         {
-                            _recentCrossings.Add((now, along));
+                            _recentCrossings.Add((simNowSec, along, votedClass, track.TrackId));
                             TotalCount++;
-                            _countsByClass[track.ClassName] = _countsByClass.GetValueOrDefault(track.ClassName) + 1;
-                            events.Add(new CountEvent(now, track.TrackId, track.ClassName, TotalCount));
+                            _countsByClass[votedClass] = _countsByClass.GetValueOrDefault(votedClass) + 1;
+                            events.Add(new CountEvent(now, track.TrackId, votedClass, TotalCount));
                         }
                     }
                 }
@@ -81,7 +118,6 @@ public sealed class LineCounter
             // Dọn bớt TrackId cũ khỏi bộ nhớ nếu số lượng lớn
             if (_previousCenters.Count > 2000)
             {
-                var activeIds = tracks.Select(t => t.TrackId).ToHashSet();
                 var staleIds = _previousCenters.Keys.Where(id => !activeIds.Contains(id)).ToList();
                 foreach (int id in staleIds)
                 {

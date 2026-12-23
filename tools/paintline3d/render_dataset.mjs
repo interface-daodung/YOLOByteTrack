@@ -198,8 +198,8 @@ async function main() {
 
     const twoCam = process.argv.includes('--two-cam');
     const TWO_CAM_PRESETS = [
-      { pos: [-0.293, 1.75, -1.963], target: [0, 1.54, 0], fov: 42 },
-      { pos: [0, 1.58, 1.9], target: [0, 1.58, 0], fov: 42 },
+      { pos: [-0.30, 2.15, -1.75], target: [0, 1.54, 0], fov: 44 },
+      { pos: [0.30, 2.15, 1.75], target: [0, 1.54, 0], fov: 44 },
     ];
 
     const started = Date.now();
@@ -208,7 +208,10 @@ async function main() {
       const isLine = twoCam ? true : rng() < lineRatio;
       const isNegative = twoCam ? false : rng() < negativeRatio;
       const palette = twoCam ? 'cream' : pickPalette(rng);
-      const t = rand(rng, 0, 10);
+      // Lấy mẫu đều trên toàn bộ vòng lặp 55s của scene.js (bản cũ rand(0, 10) bỏ mất 45s -> 4 class bị 0 ảnh!).
+      const t = twoCam
+        ? (Math.floor(i / 2) / Math.max(1, Math.ceil(count / 2))) * 55
+        : rand(rng, 0, 55);
 
       let camera;
       if (twoCam) {

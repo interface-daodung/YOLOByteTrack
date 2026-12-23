@@ -9,6 +9,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using YOLOByteTrack.App.Configuration;
+using YOLOByteTrack.App.Counting;
 using YOLOByteTrack.App.Detection;
 using YOLOByteTrack.App.VideoSources;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
@@ -20,6 +21,12 @@ public sealed record SourceChangeRequest(string? RtspUrl);
 
 /// <summary>Body của POST /api/models để đổi model ONNX đang chạy.</summary>
 public sealed record ModelSwitchRequest(string? Id);
+
+/// <summary>Body của POST /api/mode để chuyển giữa Video Benchmark đồng bộ và RTSP Live.</summary>
+public sealed record ModeSwitchRequest(string? Mode, bool? RealTimePacing = null);
+
+/// <summary>Kết quả chuyển chế độ Video Benchmark / RTSP Live.</summary>
+public sealed record ModeSwitchResult(bool Ok, string Mode, string? Error = null, string? SourceName = null, bool RealTimePacing = true);
 
 /// <summary>
 /// Web server nhẹ (Kestrel) phục vụ dashboard giám sát dây chuyền:
@@ -79,7 +86,14 @@ public sealed class DashboardServer : IAsyncDisposable
         Func<string, Task<VideoSourceSwitchResult>> switchRtsp,
         Func<string, Task<DetectorSwitchResult>> switchModel,
         IReadOnlyList<ModelCatalogEntry> catalog,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<string, bool?, Task<ModeSwitchResult>>? switchMode = null,
+        Func<GroundTruthSnapshot?>? getVideoGroundTruth = null,
+        bool dualVideoAvailable = false,
+        string? cam1VideoPath = null,
+        string? cam2VideoPath = null,
+        BenchmarkStore? benchmarkStore = null,
+        BenchmarkBatchRunner? benchmarkRunner = null)
     {
         string url = NormalizeUrl(settings.Url);
 
@@ -272,6 +286,329 @@ public sealed class DashboardServer : IAsyncDisposable
             return Results.Json(new { ok = true, id = result.ModelId, model = result.ModelName });
         });
 
+        var store = benchmarkStore ?? new BenchmarkStore();
+        var runner = benchmarkRunner ?? new BenchmarkBatchRunner(store);
+        object gtLock = new();
+        int groundTruthCount = 0;
+        int groundTruthClusters = 0;
+        int groundTruthClusterSize = 8;
+        double groundTruthSimTime = 0;
+        Dictionary<string, int> groundTruthByClass = new(StringComparer.OrdinalIgnoreCase);
+
+        string cam1Url = "rtsp://admin:123456@127.0.0.1:554/front_line";
+        string cam2Url = "rtsp://admin:123456@127.0.0.1:554/front_line_close";
+
+        app.MapGet("/api/mode", () =>
+        {
+            var snap = state.Snapshot();
+            return Results.Json(new
+            {
+                ok = true,
+                mode = snap.Mode,
+                realTimePacing = snap.RealTimePacing,
+                dualVideoAvailable,
+                cam1Video = cam1VideoPath is null ? null : Path.GetFileName(cam1VideoPath),
+                cam2Video = cam2VideoPath is null ? null : Path.GetFileName(cam2VideoPath),
+                direction = snap.Direction,
+                frameIdx = snap.FrameIdx,
+                totalFrames = snap.TotalFrames,
+                loopCount = snap.LoopCount,
+                simTimeSec = snap.SimTimeSec,
+                videoFps = snap.VideoFps,
+                processedFrames = snap.ProcessedFrames,
+                skippedFrames = snap.SkippedFrames,
+                skipPct = snap.SkipPct,
+                avgInferMs = snap.AvgInferMs,
+            });
+        });
+
+        app.MapPost("/api/mode", async (HttpContext context) =>
+        {
+            if (switchMode is null)
+            {
+                return Results.Json(new { ok = false, error = "Chức năng đổi chế độ chưa được bật." }, statusCode: 400);
+            }
+
+            ModeSwitchRequest? request;
+            try
+            {
+                request = await context.Request.ReadFromJsonAsync<ModeSwitchRequest>(context.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { ok = false, error = "Dữ liệu gửi lên không phải JSON hợp lệ." });
+            }
+
+            var requestedMode = request?.Mode?.Trim().ToLowerInvariant();
+            if (requestedMode is not ("video" or "rtsp"))
+            {
+                return Results.BadRequest(new { ok = false, error = "Mode chỉ hỗ trợ 'video' hoặc 'rtsp'." });
+            }
+
+            if (runner.IsRunning)
+            {
+                return Results.Json(new { ok = false, error = "Đang chạy Benchmark All, vui lòng dừng trước khi đổi chế độ." }, statusCode: 409);
+            }
+
+            logger.LogInformation("Yêu cầu đổi chế độ từ dashboard: {Mode} (realTimePacing={RealTime})", requestedMode, request?.RealTimePacing);
+            var result = await switchMode(requestedMode, request?.RealTimePacing);
+            if (!result.Ok)
+            {
+                return Results.Json(new { ok = false, error = result.Error ?? "Không thể đổi chế độ." }, statusCode: 400);
+            }
+
+            return Results.Json(new { ok = true, mode = result.Mode, source = result.SourceName, realTimePacing = result.RealTimePacing });
+        });
+
+        app.MapGet("/api/benchmarks", () => Results.Json(store.LoadAll()));
+
+        app.MapPost("/api/benchmarks/clear", () =>
+        {
+            store.Clear();
+            return Results.Json(new { ok = true });
+        });
+
+        app.MapGet("/api/benchmarks/export.csv", () =>
+        {
+            var csv = store.ExportCsv();
+            var bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(csv)).ToArray();
+            return Results.File(bytes, "text/csv; charset=utf-8", $"benchmarks_{DateTime.Now:yyyyMMdd_HHmmss}.csv");
+        });
+
+        app.MapGet("/api/benchmark/status", () => Results.Json(runner.GetStatus()));
+
+        app.MapPost("/api/benchmark/all", async (HttpContext context) =>
+        {
+            if (!dualVideoAvailable || switchMode is null)
+            {
+                return Results.Json(new
+                {
+                    ok = false,
+                    error = "Cần cặp video đồng bộ data/paint_conveyor_cam1.mp4 và cam2.mp4 để chạy Benchmark All có Ground Truth."
+                }, statusCode: 400);
+            }
+
+            BenchmarkAllRequest? req = null;
+            try
+            {
+                req = await context.Request.ReadFromJsonAsync<BenchmarkAllRequest>(context.RequestAborted);
+            }
+            catch
+            {
+            }
+
+            var originalModelId = state.Snapshot().ModelId;
+            bool started = runner.TryStart(
+                catalog,
+                originalModelId,
+                req,
+                switchModelAsync: async modelId =>
+                {
+                    var swRes = await switchModel(modelId);
+                    return (swRes.Ok, swRes.Error);
+                },
+                prepareVideoModeAsync: async rtPacing =>
+                {
+                    var mRes = await switchMode("video", rtPacing);
+                    return (mRes.Ok, mRes.Error);
+                },
+                resetForNextModel: () =>
+                {
+                    server._resetCounter();
+                },
+                out var err);
+
+            if (!started)
+            {
+                return Results.Json(new { ok = false, error = err }, statusCode: 409);
+            }
+
+            return Results.Json(new { ok = true, status = runner.GetStatus() });
+        });
+
+        app.MapPost("/api/benchmark/stop", () =>
+        {
+            bool stopped = runner.RequestStop();
+            return Results.Json(new { ok = stopped, status = runner.GetStatus() });
+        });
+
+        app.MapPost("/api/benchmark", async (HttpContext context) =>
+        {
+            Dictionary<string, System.Text.Json.JsonElement>? body = null;
+            try
+            {
+                body = await context.Request.ReadFromJsonAsync<Dictionary<string, System.Text.Json.JsonElement>>();
+            }
+            catch
+            {
+            }
+
+            var snap = state.Snapshot();
+            int currentGt;
+            GroundTruthSnapshot? videoGt = string.Equals(snap.Mode, "video", StringComparison.OrdinalIgnoreCase)
+                ? getVideoGroundTruth?.Invoke()
+                : null;
+            if (videoGt is not null)
+            {
+                currentGt = videoGt.GroundTruth;
+            }
+            else
+            {
+                lock (gtLock) { currentGt = groundTruthCount; }
+            }
+
+            var gt = body is not null && body.TryGetValue("groundTruth", out var gtEl) && gtEl.TryGetInt32(out var gtVal) && gtVal > 0
+                ? gtVal
+                : currentGt;
+            var notes = body is not null && body.TryGetValue("notes", out var nEl) ? nEl.GetString() ?? "" : "";
+            if (string.IsNullOrWhiteSpace(notes))
+            {
+                notes = string.Equals(snap.Mode, "video", StringComparison.OrdinalIgnoreCase)
+                    ? $"manual · {(snap.RealTimePacing ? "RT-skip" : "seq")} · Vòng {snap.LoopCount} · {snap.ConveyorElapsedSec:F0}s · skip {snap.SkipPct:F1}%"
+                    : "rtsp";
+            }
+
+            var counted = string.Equals(snap.Mode, "video", StringComparison.OrdinalIgnoreCase) && snap.FusionTotal > 0
+                ? snap.FusionTotal
+                : snap.Total;
+            var acc = gt > 0 ? Math.Round(Math.Max(0, 1.0 - Math.Abs(counted - gt) / (double)gt) * 100.0, 2) : 0.0;
+            var gtByClass = videoGt?.ByClass;
+            if (gtByClass is null)
+            {
+                lock (gtLock) { gtByClass = new Dictionary<string, int>(groundTruthByClass, StringComparer.OrdinalIgnoreCase); }
+            }
+            var predByClass = string.Equals(snap.Mode, "video", StringComparison.OrdinalIgnoreCase) && snap.FusionByClass.Count > 0
+                ? snap.FusionByClass
+                : snap.ByClass;
+            double perClassAcc = ComputePerClassAccuracy(predByClass, gtByClass);
+
+            var modelId = string.IsNullOrWhiteSpace(snap.ModelId) ? "default" : snap.ModelId;
+            var modelName = catalog.FirstOrDefault(m => string.Equals(m.Id, modelId, StringComparison.OrdinalIgnoreCase))?.Name ?? modelId;
+            var rec = store.Add(new BenchmarkRecord(
+                modelId,
+                modelName,
+                Math.Round(snap.Fps, 2),
+                counted,
+                gt,
+                acc,
+                notes,
+                DateTimeOffset.UtcNow,
+                Cam1Count: snap.Cam1Total > 0 ? snap.Cam1Total : snap.Total,
+                Cam2Count: snap.Cam2Total,
+                TotalTrackIds: snap.Cam1Ids + snap.Cam2Ids,
+                PerClassAccuracyPct: perClassAcc,
+                Mode: snap.Mode,
+                DurationSec: Math.Round(snap.ConveyorElapsedSec, 1),
+                ProcessedFrames: snap.ProcessedFrames,
+                SkippedFrames: snap.SkippedFrames,
+                SkipPct: snap.SkipPct,
+                AvgInferMs: snap.AvgInferMs,
+                TotalDetections: snap.Detections,
+                RealTimePacing: snap.RealTimePacing,
+                Status: "ok",
+                Cam1ByClass: new Dictionary<string, int>(snap.Cam1ByClass, StringComparer.OrdinalIgnoreCase),
+                Cam2ByClass: new Dictionary<string, int>(snap.Cam2ByClass, StringComparer.OrdinalIgnoreCase),
+                FusionByClass: new Dictionary<string, int>(predByClass, StringComparer.OrdinalIgnoreCase),
+                GroundTruthByClass: new Dictionary<string, int>(gtByClass, StringComparer.OrdinalIgnoreCase)));
+            return Results.Json(rec);
+        });
+
+        app.MapGet("/api/ground-truth", () =>
+        {
+            var snap = state.Snapshot();
+            if (string.Equals(snap.Mode, "video", StringComparison.OrdinalIgnoreCase) && getVideoGroundTruth is not null)
+            {
+                var vgt = getVideoGroundTruth();
+                if (vgt is not null)
+                {
+                    return Results.Json(new
+                    {
+                        groundTruth = vgt.GroundTruth,
+                        clusters = vgt.Clusters,
+                        clusterSize = vgt.ClusterSize,
+                        simTimeSec = vgt.SimTimeSec,
+                        frameIdx = vgt.FrameIdx,
+                        totalFrames = vgt.TotalFrames,
+                        loopCount = vgt.LoopCount,
+                        videoFps = vgt.VideoFps,
+                        source = vgt.Source,
+                        byClass = vgt.ByClass,
+                    });
+                }
+            }
+
+            lock (gtLock)
+            {
+                return Results.Json(new
+                {
+                    groundTruth = groundTruthCount,
+                    clusters = groundTruthClusters,
+                    clusterSize = groundTruthClusterSize,
+                    simTimeSec = groundTruthSimTime,
+                    frameIdx = 0L,
+                    totalFrames = 0L,
+                    loopCount = 1L,
+                    videoFps = 0.0,
+                    source = "rtsp-external",
+                    byClass = new Dictionary<string, int>(groundTruthByClass),
+                });
+            }
+        });
+
+        app.MapPost("/api/ground-truth", async (HttpContext context) =>
+        {
+            var body = await context.Request.ReadFromJsonAsync<Dictionary<string, System.Text.Json.JsonElement>>();
+            if (body is not null)
+            {
+                lock (gtLock)
+                {
+                    if (body.TryGetValue("groundTruth", out var gtEl) && gtEl.TryGetInt32(out var gt))
+                        groundTruthCount = gt;
+                    if (body.TryGetValue("clusters", out var clEl) && clEl.TryGetInt32(out var cl))
+                        groundTruthClusters = cl;
+                    if (body.TryGetValue("clusterSize", out var csEl) && csEl.TryGetInt32(out var cs))
+                        groundTruthClusterSize = cs;
+                    if (body.TryGetValue("simTimeSec", out var tEl) && tEl.TryGetDouble(out var simT))
+                        groundTruthSimTime = simT;
+                    if (body.TryGetValue("byClass", out var bcEl) && bcEl.ValueKind == System.Text.Json.JsonValueKind.Object)
+                    {
+                        groundTruthByClass.Clear();
+                        foreach (var prop in bcEl.EnumerateObject())
+                        {
+                            if (prop.Value.TryGetInt32(out var v))
+                                groundTruthByClass[prop.Name] = v;
+                        }
+                    }
+                }
+            }
+            lock (gtLock)
+            {
+                return Results.Json(new { ok = true, groundTruth = groundTruthCount, clusters = groundTruthClusters });
+            }
+        });
+
+        app.MapGet("/api/dual-cam", () => Results.Json(new
+        {
+            cam1Url,
+            cam2Url,
+            cam1Label = "Cam 1 · front_line (Detect + ByteTrack)",
+            cam2Label = "Cam 2 · front_line_close (Đối diện)",
+        }));
+
+        app.MapPost("/api/dual-cam", async (HttpContext context) =>
+        {
+            var body = await context.Request.ReadFromJsonAsync<Dictionary<string, string>>();
+            if (body is not null && body.TryGetValue("cam2Url", out var nextCam2) && !string.IsNullOrWhiteSpace(nextCam2))
+            {
+                if (!StreamUrl.TryNormalize(nextCam2, out var normalized, out var err))
+                {
+                    return Results.Json(new { ok = false, error = err }, statusCode: 400);
+                }
+                cam2Url = normalized;
+            }
+            return Results.Json(new { ok = true, cam1Url, cam2Url });
+        });
+
         app.MapGet("/snapshot.jpg", () =>
         {
             var jpeg = state.CurrentJpeg();
@@ -281,6 +618,7 @@ public sealed class DashboardServer : IAsyncDisposable
         });
 
         app.MapGet("/stream.mjpg", server.StreamMjpegAsync);
+        app.MapGet("/cam2.mjpg", server.StreamCam2MjpegAsync);
 
         // Xem stream "thô" từ một link bất kỳ: không chạy YOLO/ByteTrack/LineCounter,
         // không vẽ bounding box hay vạch đếm, chỉ chuyển tiếp hình.
@@ -301,6 +639,7 @@ public sealed class DashboardServer : IAsyncDisposable
         context.Response.Headers["X-Accel-Buffering"] = "no";
 
         long sequence = 0;
+        _state.EnterCam1Viewer();
         try
         {
             await context.Response.Body.FlushAsync(ct);
@@ -331,6 +670,56 @@ public sealed class DashboardServer : IAsyncDisposable
         }
         catch (ObjectDisposedException)
         {
+        }
+        finally
+        {
+            _state.ExitCam1Viewer();
+        }
+    }
+
+    private async Task StreamCam2MjpegAsync(HttpContext context)
+    {
+        var ct = context.RequestAborted;
+        context.Response.ContentType = "multipart/x-mixed-replace; boundary=frame";
+        context.Response.Headers.CacheControl = "no-store, no-cache, must-revalidate";
+        context.Response.Headers.Pragma = "no-cache";
+        context.Response.Headers["X-Accel-Buffering"] = "no";
+
+        long sequence = 0;
+        _state.EnterCam2Viewer();
+        try
+        {
+            await context.Response.Body.FlushAsync(ct);
+
+            while (!ct.IsCancellationRequested)
+            {
+                var (jpeg, newSequence) = _state.WaitForCam2Jpeg(sequence, 5000, ct);
+                if (jpeg is null)
+                {
+                    continue;
+                }
+
+                sequence = newSequence;
+                var header = Encoding.ASCII.GetBytes(
+                    $"\r\n--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {jpeg.Length}\r\n\r\n");
+
+                await context.Response.Body.WriteAsync(header, ct);
+                await context.Response.Body.WriteAsync(jpeg, ct);
+                await context.Response.Body.FlushAsync(ct);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (IOException)
+        {
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+        finally
+        {
+            _state.ExitCam2Viewer();
         }
     }
 
@@ -468,6 +857,20 @@ public sealed class DashboardServer : IAsyncDisposable
         {
             resized?.Dispose();
         }
+    }
+
+    private static double ComputePerClassAccuracy(IReadOnlyDictionary<string, int> pred, IReadOnlyDictionary<string, int> gt)
+    {
+        var expectedClasses = gt.Where(kv => kv.Value > 0).ToList();
+        if (expectedClasses.Count == 0) return 0.0;
+        double sum = 0.0;
+        foreach (var (cls, expected) in expectedClasses)
+        {
+            int actual = pred.TryGetValue(cls, out var v) ? v : 0;
+            sum += Math.Max(0.0, 1.0 - Math.Abs(actual - expected) / (double)expected);
+        }
+
+        return Math.Round((sum / expectedClasses.Count) * 100.0, 2);
     }
 
     private static string NormalizeUrl(string? url)

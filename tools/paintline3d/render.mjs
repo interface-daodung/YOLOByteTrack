@@ -310,7 +310,10 @@ async function main() {
       return;
     }
 
-    const outVideo = path.join(ROOT, 'data', 'paint_conveyor.mp4');
+    const outArg = argValue('--out');
+    const outVideo = outArg
+      ? (path.isAbsolute(outArg) ? outArg : path.resolve(ROOT, outArg))
+      : path.join(ROOT, 'data', 'paint_conveyor.mp4');
     fs.mkdirSync(path.dirname(outVideo), { recursive: true });
     const ffmpegBin = findFfmpeg();
     const baseInputArgs = [

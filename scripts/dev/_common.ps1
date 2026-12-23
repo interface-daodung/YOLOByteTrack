@@ -1,4 +1,4 @@
-# Shared helpers for the dev scripts (dot-source this file).
+﻿# Shared helpers for the dev scripts (dot-source this file).
 $ErrorActionPreference = 'Stop'
 
 $script:Root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
@@ -57,7 +57,10 @@ function Get-SavedPid([string]$Name) {
 function Stop-ProcessTree([int]$ProcessId) {
     try {
         & taskkill /PID $ProcessId /T /F 2>$null | Out-Null
-    } catch { }
+        return ($LASTEXITCODE -eq 0)
+    } catch {
+        return $false
+    }
 }
 
 function Stop-SavedProcess([string]$Name) {
@@ -65,7 +68,12 @@ function Stop-SavedProcess([string]$Name) {
     if ($null -eq $saved) { return $false }
     $proc = Get-Process -Id $saved -ErrorAction SilentlyContinue
     if ($null -ne $proc) {
-        Stop-ProcessTree $saved
+        $ok = Stop-ProcessTree $saved
+        Start-Sleep -Milliseconds 150
+        if (-not $ok -and (Get-Process -Id $saved -ErrorAction SilentlyContinue)) {
+            Write-Warn "Cannot stop $Name (PID $saved) - likely running as Administrator. Close it from an Admin PowerShell or Task Manager."
+            return $false
+        }
         return $true
     }
     return $false
@@ -79,8 +87,9 @@ function Stop-RepoProcesses([string]$ProcessName, [string]$PathPrefix = $script:
     $procs = Get-CimInstance Win32_Process -Filter "Name='$ProcessName'" -ErrorAction SilentlyContinue |
         Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($PathPrefix, [StringComparison]::OrdinalIgnoreCase) }
     foreach ($proc in $procs) {
-        Stop-ProcessTree $proc.ProcessId
-        $stopped++
+        if (Stop-ProcessTree $proc.ProcessId) {
+            $stopped++
+        }
     }
     return $stopped
 }

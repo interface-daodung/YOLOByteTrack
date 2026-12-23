@@ -14,11 +14,18 @@ public sealed class YoloOnnxDetector : IDisposable
     private enum ModelFormat
     {
         YoloV8,
-        Yolox
+        Yolox,
+        PicoDet,
+        DFine,
+        RfDetr
     }
+
+    private static readonly int[] YoloxStrides = [8, 16, 32];
 
     private readonly InferenceSession _session;
     private readonly string _inputName;
+    private readonly string? _scaleFactorInputName;
+    private readonly string? _origTargetSizesInputName;
     private readonly ModelFormat _format;
     private readonly int _inputSize;
     private volatile float _confThreshold;
@@ -28,6 +35,13 @@ public sealed class YoloOnnxDetector : IDisposable
     private readonly float _maxAreaRatio;
     private readonly float _containmentRatio;
     private readonly float _containmentMinGrowth;
+
+    // Bộ đệm tái sử dụng để tránh cấp phát ~2 MB/frame (GC pressure lớn trên CPU công nghiệp khi chạy 2 cam).
+    private readonly DenseTensor<float> _inputTensor;
+    private readonly NamedOnnxValue[] _singleInputValues;
+    private readonly Mat _resizedMat = new();
+    private readonly Mat _paddedMat;
+    private readonly Mat _rgbMat = new();
 
     public YoloOnnxDetector(ModelSettings settings)
     {
@@ -67,12 +81,17 @@ public sealed class YoloOnnxDetector : IDisposable
         }
         catch (Exception) when (openVino)
         {
-            // Provider OpenVINO lỗi lúc tạo session (vd thiếu driver iGPU): chạy tiếp bằng CPU.
-            Console.Error.WriteLine("[WARN] Tạo session với OpenVINO thất bại - chuyển sang CPU.");
+            // Provider OpenVINO lỗi lúc tạo session (vd thiếu driver iGPU hoặc CPU dòng -F không có iGPU): chạy tiếp bằng CPU.
+            Console.Error.WriteLine($"[WARN] Tạo session với OpenVINO ({settings.OpenVinoDevice}) thất bại - chuyển sang CPU. Gợi ý: đặt OpenVinoDevice='CPU' để chạy nhanh hơn.");
             using var cpuOptions = new SessionOptions();
             _session = new InferenceSession(modelPath, cpuOptions);
         }
-        _inputName = _session.InputMetadata.Keys.First();
+        _inputName = _session.InputMetadata.Keys.FirstOrDefault(k =>
+                !k.Equals("scale_factor", StringComparison.OrdinalIgnoreCase)
+                && !k.Equals("orig_target_sizes", StringComparison.OrdinalIgnoreCase))
+            ?? _session.InputMetadata.Keys.First();
+        _scaleFactorInputName = _session.InputMetadata.Keys.FirstOrDefault(k => k.Equals("scale_factor", StringComparison.OrdinalIgnoreCase));
+        _origTargetSizesInputName = _session.InputMetadata.Keys.FirstOrDefault(k => k.Equals("orig_target_sizes", StringComparison.OrdinalIgnoreCase));
         // Ưu tiên kích thước ghi trong model (NCHW: [1, 3, H, W]) để không phải sửa
         // cấu hình mỗi lần export model với imgsz khác. Nếu model dùng kích thước
         // động thì mới dùng Model:InputSize.
@@ -83,18 +102,29 @@ public sealed class YoloOnnxDetector : IDisposable
         _confThreshold = settings.ConfidenceThreshold;
         _iouThreshold = settings.IouThreshold;
         _classNames = settings.ClassNames;
-        _format = ResolveFormat(settings.Format, _session.OutputMetadata.Values.First().Dimensions, _classNames.Length);
+        bool isRfDetrOut = _session.OutputMetadata.ContainsKey("dets") && _session.OutputMetadata.ContainsKey("labels");
+        _format = ResolveFormat(settings.Format, _session.OutputMetadata.Values.First().Dimensions, _classNames.Length, _scaleFactorInputName is not null, _origTargetSizesInputName is not null, isRfDetrOut);
         _minAspectRatio = settings.MinAspectRatio;
         _maxAreaRatio = settings.MaxAreaRatio;
         _containmentRatio = settings.ContainmentSuppressionRatio;
         _containmentMinGrowth = settings.ContainmentMinGrowth;
+        _inputTensor = new DenseTensor<float>([1, 3, _inputSize, _inputSize]);
+        _singleInputValues = [NamedOnnxValue.CreateFromTensor(_inputName, _inputTensor)];
+        _paddedMat = new Mat(_inputSize, _inputSize, MatType.CV_8UC3, new Scalar(114, 114, 114));
     }
 
     /// <summary>Kích thước cạnh vuông mà model ONNX mong đợi (px).</summary>
     public int InputSize => _inputSize;
 
     /// <summary>Định dạng model đã được nhận diện (dùng cho log / kiểm thử).</summary>
-    public string FormatName => _format == ModelFormat.Yolox ? "yolox" : "yolov8";
+    public string FormatName => _format switch
+    {
+        ModelFormat.Yolox => "yolox",
+        ModelFormat.PicoDet => "picodet",
+        ModelFormat.DFine => "dfine",
+        ModelFormat.RfDetr => "rfdetr",
+        _ => "yolov8",
+    };
 
     /// <summary>Ngưỡng tin cậy tối thiểu; chỉnh được lúc đang chạy từ dashboard.</summary>
     public float ConfidenceThreshold
@@ -117,14 +147,45 @@ public sealed class YoloOnnxDetector : IDisposable
     /// </summary>
     public IReadOnlyList<DetectionResult> LastSuppressedDetections { get; private set; } = [];
 
-    private static ModelFormat ResolveFormat(string? configured, int[] outputDims, int classCount)
+    private static ModelFormat ResolveFormat(
+        string? configured,
+        int[] outputDims,
+        int classCount,
+        bool hasScaleFactor = false,
+        bool hasOrigTargetSizes = false,
+        bool isRfDetrOut = false)
     {
         switch ((configured ?? "auto").Trim().ToLowerInvariant())
         {
+            case "dfine" or "d-fine":
+                return ModelFormat.DFine;
+            case "rfdetr" or "rf-detr":
+                return ModelFormat.RfDetr;
+            case "picodet" or "paddle" or "paddledetection":
+                return ModelFormat.PicoDet;
             case "yolox":
                 return ModelFormat.Yolox;
             case "yolov8" or "yolo11" or "ultralytics":
                 return ModelFormat.YoloV8;
+        }
+
+        // auto: D-FINE export kèm postprocessor có input orig_target_sizes + output (labels, boxes, scores).
+        if (hasOrigTargetSizes)
+        {
+            return ModelFormat.DFine;
+        }
+
+        // auto: RF-DETR export có 2 output: dets ([1,300,4]) + labels ([1,300,C+1] logits).
+        if (isRfDetrOut)
+        {
+            return ModelFormat.RfDetr;
+        }
+
+        // auto: PaddleDetection PicoDet (export kèm MultiClassNMS) có 2 input: image + scale_factor,
+        // output[0] dạng [N, 6] = [class_id, score, x1, y1, x2, y2].
+        if (hasScaleFactor || (outputDims.Length == 2 && outputDims[1] == 6))
+        {
+            return ModelFormat.PicoDet;
         }
 
         // auto: YOLOX xuất [1, numAnchors, 5 + numClasses] (có objectness),
@@ -150,73 +211,331 @@ public sealed class YoloOnnxDetector : IDisposable
             return [];
         }
 
-        var (inputTensor, scale, padX, padY) = PreprocessLetterbox(frame);
-        var inputs = new List<NamedOnnxValue>
+        return _format switch
         {
-            NamedOnnxValue.CreateFromTensor(_inputName, inputTensor)
+            ModelFormat.PicoDet => DetectPicoDet(frame),
+            ModelFormat.DFine => DetectDFine(frame),
+            ModelFormat.RfDetr => DetectRfDetr(frame),
+            _ => DetectYolo(frame),
         };
+    }
 
-        using var results = _session.Run(inputs);
+    private List<DetectionResult> DetectYolo(Mat frame)
+    {
+        var (scale, padX, padY) = PreprocessLetterbox(frame);
+        using var results = _session.Run(_singleInputValues);
         var output = results[0].AsTensor<float>();
         return _format == ModelFormat.Yolox
             ? PostprocessYolox(output, frame.Width, frame.Height, scale, padX, padY)
             : Postprocess(output, frame.Width, frame.Height, scale, padX, padY);
     }
 
-    private (DenseTensor<float> Tensor, float Scale, int PadX, int PadY) PreprocessLetterbox(Mat frame)
+    /// <summary>
+    /// Suy luận D-FINE ONNX (export kèm postprocessor):
+    /// - Input "images": RGB float32 [0..1], resize thẳng (keep_ratio=false) về NxN, NCHW.
+    /// - Input "orig_target_sizes": int64 [1, 2] = [origWidth, origHeight].
+    /// - Outputs: labels [1, N] int64, boxes [1, N, 4] xyxy pixel, scores [1, N] float32.
+    /// </summary>
+    private List<DetectionResult> DetectDFine(Mat frame)
+    {
+        using var resized = new Mat();
+        Cv2.Resize(frame, resized, new Size(_inputSize, _inputSize), 0, 0, InterpolationFlags.Linear);
+        using var rgb = new Mat();
+        Cv2.CvtColor(resized, rgb, ColorConversionCodes.BGR2RGB);
+
+        var imageTensor = new DenseTensor<float>([1, 3, _inputSize, _inputSize]);
+        int channelLength = _inputSize * _inputSize;
+        unsafe
+        {
+            byte* ptr = (byte*)rgb.DataPointer;
+            for (int y = 0; y < _inputSize; y++)
+            {
+                int rowOffset = y * _inputSize;
+                for (int x = 0; x < _inputSize; x++)
+                {
+                    int pixelIdx = (rowOffset + x) * 3;
+                    int tensorIdx = rowOffset + x;
+                    imageTensor.Buffer.Span[tensorIdx] = ptr[pixelIdx] / 255f;
+                    imageTensor.Buffer.Span[channelLength + tensorIdx] = ptr[pixelIdx + 1] / 255f;
+                    imageTensor.Buffer.Span[2 * channelLength + tensorIdx] = ptr[pixelIdx + 2] / 255f;
+                }
+            }
+        }
+
+        var sizeTensor = new DenseTensor<long>([1, 2]);
+        sizeTensor[0, 0] = frame.Width;
+        sizeTensor[0, 1] = frame.Height;
+
+        var inputs = new List<NamedOnnxValue>
+        {
+            NamedOnnxValue.CreateFromTensor(_inputName, imageTensor),
+            NamedOnnxValue.CreateFromTensor(_origTargetSizesInputName!, sizeTensor),
+        };
+
+        using var results = _session.Run(inputs);
+        var labelsRes = results.First(r => r.Name.Equals("labels", StringComparison.OrdinalIgnoreCase)).AsTensor<long>();
+        var boxesRes = results.First(r => r.Name.Equals("boxes", StringComparison.OrdinalIgnoreCase)).AsTensor<float>();
+        var scoresRes = results.First(r => r.Name.Equals("scores", StringComparison.OrdinalIgnoreCase)).AsTensor<float>();
+
+        int numDets = scoresRes.Dimensions.Length >= 2 ? scoresRes.Dimensions[1] : 0;
+        var boxes = new List<Rect2d>();
+        var scores = new List<float>();
+        var classIds = new List<int>();
+        for (int i = 0; i < numDets; i++)
+        {
+            float score = scoresRes[0, i];
+            if (score < _confThreshold) continue;
+            int clsId = (int)labelsRes[0, i];
+            if (clsId < 0) continue;
+
+            float x1 = Math.Clamp(boxesRes[0, i, 0], 0, frame.Width);
+            float y1 = Math.Clamp(boxesRes[0, i, 1], 0, frame.Height);
+            float x2 = Math.Clamp(boxesRes[0, i, 2], 0, frame.Width);
+            float y2 = Math.Clamp(boxesRes[0, i, 3], 0, frame.Height);
+            float bw = x2 - x1;
+            float bh = y2 - y1;
+            if (bw < 1f || bh < 1f) continue;
+
+            boxes.Add(new Rect2d(x1, y1, bw, bh));
+            scores.Add(score);
+            classIds.Add(clsId);
+        }
+
+        return FinalizeDetections(boxes, scores, classIds, frame.Width, frame.Height);
+    }
+
+    /// <summary>
+    /// Suy luận RF-DETR ONNX:
+    /// - Input "input": RGB float32 chuẩn hóa ImageNet (mean=[0.485,0.456,0.406], std=[0.229,0.224,0.225]), resize thẳng NxN.
+    /// - Outputs: dets [1, 300, 4] (cx, cy, w, h chuẩn hóa 0..1), labels [1, 300, numClasses+1] (logits -> sigmoid).
+    /// </summary>
+    private List<DetectionResult> DetectRfDetr(Mat frame)
+    {
+        using var resized = new Mat();
+        Cv2.Resize(frame, resized, new Size(_inputSize, _inputSize), 0, 0, InterpolationFlags.Linear);
+        using var rgb = new Mat();
+        Cv2.CvtColor(resized, rgb, ColorConversionCodes.BGR2RGB);
+
+        var imageTensor = new DenseTensor<float>([1, 3, _inputSize, _inputSize]);
+        int channelLength = _inputSize * _inputSize;
+        unsafe
+        {
+            byte* ptr = (byte*)rgb.DataPointer;
+            for (int y = 0; y < _inputSize; y++)
+            {
+                int rowOffset = y * _inputSize;
+                for (int x = 0; x < _inputSize; x++)
+                {
+                    int pixelIdx = (rowOffset + x) * 3;
+                    int tensorIdx = rowOffset + x;
+                    imageTensor.Buffer.Span[tensorIdx] = (ptr[pixelIdx] / 255f - 0.485f) / 0.229f;
+                    imageTensor.Buffer.Span[channelLength + tensorIdx] = (ptr[pixelIdx + 1] / 255f - 0.456f) / 0.224f;
+                    imageTensor.Buffer.Span[2 * channelLength + tensorIdx] = (ptr[pixelIdx + 2] / 255f - 0.406f) / 0.225f;
+                }
+            }
+        }
+
+        var inputs = new List<NamedOnnxValue>
+        {
+            NamedOnnxValue.CreateFromTensor(_inputName, imageTensor),
+        };
+
+        using var results = _session.Run(inputs);
+        var detsRes = results.First(r => r.Name.Equals("dets", StringComparison.OrdinalIgnoreCase)).AsTensor<float>();
+        var logitsRes = results.First(r => r.Name.Equals("labels", StringComparison.OrdinalIgnoreCase)).AsTensor<float>();
+
+        int numQueries = logitsRes.Dimensions[1];
+        int numLogits = logitsRes.Dimensions[2];
+        int validClasses = _classNames.Length > 0 ? Math.Min(_classNames.Length, numLogits) : numLogits;
+
+        var boxes = new List<Rect2d>();
+        var scores = new List<float>();
+        var classIds = new List<int>();
+        for (int q = 0; q < numQueries; q++)
+        {
+            float bestProb = 0f;
+            int bestCls = 0;
+            for (int c = 0; c < validClasses; c++)
+            {
+                float logit = logitsRes[0, q, c];
+                float prob = 1f / (1f + MathF.Exp(-logit));
+                if (prob > bestProb)
+                {
+                    bestProb = prob;
+                    bestCls = c;
+                }
+            }
+
+            if (bestProb < _confThreshold) continue;
+
+            float cx = detsRes[0, q, 0] * frame.Width;
+            float cy = detsRes[0, q, 1] * frame.Height;
+            float bw = detsRes[0, q, 2] * frame.Width;
+            float bh = detsRes[0, q, 3] * frame.Height;
+            float x1 = Math.Clamp(cx - bw / 2f, 0, frame.Width);
+            float y1 = Math.Clamp(cy - bh / 2f, 0, frame.Height);
+            float x2 = Math.Clamp(cx + bw / 2f, 0, frame.Width);
+            float y2 = Math.Clamp(cy + bh / 2f, 0, frame.Height);
+            if (x2 - x1 < 1f || y2 - y1 < 1f) continue;
+
+            boxes.Add(new Rect2d(x1, y1, x2 - x1, y2 - y1));
+            scores.Add(bestProb);
+            classIds.Add(bestCls);
+        }
+
+        return FinalizeDetections(boxes, scores, classIds, frame.Width, frame.Height);
+    }
+
+    /// <summary>
+    /// Suy luận PaddleDetection PP-PicoDet (export với TestReader.fuse_normalize=true + MultiClassNMS):
+    /// - Input "image": RGB float32 [0..255] (KHÔNG chia 255), resize thẳng (keep_ratio=false) về NxN, NCHW.
+    /// - Input "scale_factor": [1, 2] = [N / origH, N / origW].
+    /// - Output [0]: [numDet, 6] với mỗi dòng [class_id, score, x1, y1, x2, y2] đã quy về pixel gốc.
+    /// </summary>
+    private List<DetectionResult> DetectPicoDet(Mat frame)
+    {
+        using var resized = new Mat();
+        Cv2.Resize(frame, resized, new Size(_inputSize, _inputSize), 0, 0, InterpolationFlags.Cubic);
+        using var rgb = new Mat();
+        Cv2.CvtColor(resized, rgb, ColorConversionCodes.BGR2RGB);
+
+        var imageTensor = new DenseTensor<float>([1, 3, _inputSize, _inputSize]);
+        int channelLength = _inputSize * _inputSize;
+        unsafe
+        {
+            byte* ptr = (byte*)rgb.DataPointer;
+            for (int y = 0; y < _inputSize; y++)
+            {
+                int rowOffset = y * _inputSize;
+                for (int x = 0; x < _inputSize; x++)
+                {
+                    int pixelIdx = (rowOffset + x) * 3;
+                    int tensorIdx = rowOffset + x;
+                    imageTensor.Buffer.Span[tensorIdx] = ptr[pixelIdx];
+                    imageTensor.Buffer.Span[channelLength + tensorIdx] = ptr[pixelIdx + 1];
+                    imageTensor.Buffer.Span[2 * channelLength + tensorIdx] = ptr[pixelIdx + 2];
+                }
+            }
+        }
+
+        var inputs = new List<NamedOnnxValue>
+        {
+            NamedOnnxValue.CreateFromTensor(_inputName, imageTensor),
+        };
+        if (_scaleFactorInputName is not null)
+        {
+            var scaleTensor = new DenseTensor<float>([1, 2]);
+            scaleTensor[0, 0] = (float)_inputSize / Math.Max(1, frame.Height);
+            scaleTensor[0, 1] = (float)_inputSize / Math.Max(1, frame.Width);
+            inputs.Add(NamedOnnxValue.CreateFromTensor(_scaleFactorInputName, scaleTensor));
+        }
+
+        using var results = _session.Run(inputs);
+        var output = results[0].AsTensor<float>();
+        var dims = output.Dimensions;
+        if (dims.Length < 2 || dims[0] == 0 || dims[1] < 6)
+        {
+            return [];
+        }
+
+        var boxes = new List<Rect2d>();
+        var scores = new List<float>();
+        var classIds = new List<int>();
+        for (int i = 0; i < dims[0]; i++)
+        {
+            int clsId = (int)MathF.Round(output[i, 0]);
+            float score = output[i, 1];
+            if (clsId < 0 || score < _confThreshold)
+            {
+                continue;
+            }
+
+            float x1 = Math.Clamp(output[i, 2], 0, frame.Width);
+            float y1 = Math.Clamp(output[i, 3], 0, frame.Height);
+            float x2 = Math.Clamp(output[i, 4], 0, frame.Width);
+            float y2 = Math.Clamp(output[i, 5], 0, frame.Height);
+            float bw = x2 - x1;
+            float bh = y2 - y1;
+            if (bw < 1f || bh < 1f)
+            {
+                continue;
+            }
+
+            boxes.Add(new Rect2d(x1, y1, bw, bh));
+            scores.Add(score);
+            classIds.Add(clsId);
+        }
+
+        return FinalizeDetections(boxes, scores, classIds, frame.Width, frame.Height);
+    }
+
+    private (float Scale, int PadX, int PadY) PreprocessLetterbox(Mat frame)
     {
         float scale = Math.Min((float)_inputSize / frame.Width, (float)_inputSize / frame.Height);
         int newW = (int)Math.Round(frame.Width * scale);
         int newH = (int)Math.Round(frame.Height * scale);
         // YOLOX đệm ảnh về góc trên-trái; YOLOv8/YOLO11 đệm giữa khung.
-        int padX = _format == ModelFormat.Yolox ? 0 : (_inputSize - newW) / 2;
-        int padY = _format == ModelFormat.Yolox ? 0 : (_inputSize - newH) / 2;
+        bool isYolox = _format == ModelFormat.Yolox;
+        int padX = isYolox ? 0 : (_inputSize - newW) / 2;
+        int padY = isYolox ? 0 : (_inputSize - newH) / 2;
 
-        using var resized = new Mat();
-        Cv2.Resize(frame, resized, new Size(newW, newH));
-
-        using var padded = new Mat(_inputSize, _inputSize, MatType.CV_8UC3, new Scalar(114, 114, 114));
-        using var roi = new Mat(padded, new Rect(padX, padY, newW, newH));
-        resized.CopyTo(roi);
-
-        // YOLOX dùng ảnh BGR thô (0..255); YOLOv8/YOLO11 dùng RGB chuẩn hoá (0..1).
-        Mat? rgb = null;
-        if (_format == ModelFormat.YoloV8)
+        Cv2.Resize(frame, _resizedMat, new Size(newW, newH), 0, 0, InterpolationFlags.Linear);
+        _paddedMat.SetTo(new Scalar(114, 114, 114));
+        using (var roi = new Mat(_paddedMat, new Rect(padX, padY, newW, newH)))
         {
-            rgb = new Mat();
-            Cv2.CvtColor(padded, rgb, ColorConversionCodes.BGR2RGB);
+            _resizedMat.CopyTo(roi);
         }
 
-        try
+        // YOLOX dùng ảnh BGR thô (0..255); YOLOv8/YOLO11 dùng RGB chuẩn hoá (0..1).
+        Mat source = _paddedMat;
+        if (!isYolox)
         {
-            Mat source = rgb ?? padded;
-            float divisor = _format == ModelFormat.Yolox ? 1f : 255f;
-            var tensor = new DenseTensor<float>([1, 3, _inputSize, _inputSize]);
-            int channelLength = _inputSize * _inputSize;
+            Cv2.CvtColor(_paddedMat, _rgbMat, ColorConversionCodes.BGR2RGB);
+            source = _rgbMat;
+        }
 
-            unsafe
+        int channelLength = _inputSize * _inputSize;
+        var span = _inputTensor.Buffer.Span;
+        int step = (int)source.Step();
+        unsafe
+        {
+            byte* basePtr = (byte*)source.DataPointer;
+            if (isYolox)
             {
-                byte* ptr = (byte*)source.DataPointer;
                 for (int y = 0; y < _inputSize; y++)
                 {
+                    byte* row = basePtr + y * step;
                     int rowOffset = y * _inputSize;
                     for (int x = 0; x < _inputSize; x++)
                     {
-                        int pixelIdx = (rowOffset + x) * 3;
-                        int tensorIdx = rowOffset + x;
-                        tensor.Buffer.Span[tensorIdx] = ptr[pixelIdx] / divisor;
-                        tensor.Buffer.Span[channelLength + tensorIdx] = ptr[pixelIdx + 1] / divisor;
-                        tensor.Buffer.Span[2 * channelLength + tensorIdx] = ptr[pixelIdx + 2] / divisor;
+                        int pi = x * 3;
+                        int ti = rowOffset + x;
+                        span[ti] = row[pi];
+                        span[channelLength + ti] = row[pi + 1];
+                        span[2 * channelLength + ti] = row[pi + 2];
                     }
                 }
             }
+            else
+            {
+                const float inv255 = 1f / 255f;
+                for (int y = 0; y < _inputSize; y++)
+                {
+                    byte* row = basePtr + y * step;
+                    int rowOffset = y * _inputSize;
+                    for (int x = 0; x < _inputSize; x++)
+                    {
+                        int pi = x * 3;
+                        int ti = rowOffset + x;
+                        span[ti] = row[pi] * inv255;
+                        span[channelLength + ti] = row[pi + 1] * inv255;
+                        span[2 * channelLength + ti] = row[pi + 2] * inv255;
+                    }
+                }
+            }
+        }
 
-            return (tensor, scale, padX, padY);
-        }
-        finally
-        {
-            rgb?.Dispose();
-        }
+        return (scale, padX, padY);
     }
 
     private List<DetectionResult> Postprocess(
@@ -320,65 +639,102 @@ public sealed class YoloOnnxDetector : IDisposable
         var boxes = new List<Rect2d>();
         var scores = new List<float>();
         var classIds = new List<int>();
+        float conf = _confThreshold;
+        float invScale = 1f / scale;
+
+        ReadOnlySpan<float> flat = output is DenseTensor<float> dense ? dense.Buffer.Span : default;
+        bool useFlat = !flat.IsEmpty && !channelsFirst;
 
         int anchorIndex = 0;
-        foreach (int stride in new[] { 8, 16, 32 })
+        foreach (int stride in YoloxStrides)
         {
             int grid = _inputSize / stride;
             for (int gy = 0; gy < grid && anchorIndex < numAnchors; gy++)
             {
                 for (int gx = 0; gx < grid && anchorIndex < numAnchors; gx++, anchorIndex++)
                 {
-                    float obj = channelsFirst ? output[0, 4, anchorIndex] : output[0, anchorIndex, 4];
-
-                    float bestClassScore = 0f;
-                    int bestClassId = 0;
-                    for (int c = 0; c < numClasses; c++)
+                    float obj;
+                    if (useFlat)
                     {
-                        float cls = channelsFirst ? output[0, 5 + c, anchorIndex] : output[0, anchorIndex, 5 + c];
-                        if (cls > bestClassScore)
+                        int rowBase = anchorIndex * numFeatures;
+                        obj = flat[rowBase + 4];
+                        // Loại sớm: vì cls score <= 1.0 nên nếu obj < conf thì tích obj*cls chắc chắn < conf (~95% anchor bị bỏ ngay).
+                        if (obj < conf) continue;
+
+                        float bestClassScore = 0f;
+                        int bestClassId = 0;
+                        for (int c = 0; c < numClasses; c++)
                         {
-                            bestClassScore = cls;
-                            bestClassId = c;
+                            float cls = flat[rowBase + 5 + c];
+                            if (cls > bestClassScore)
+                            {
+                                bestClassScore = cls;
+                                bestClassId = c;
+                            }
                         }
-                    }
 
-                    float score = obj * bestClassScore;
-                    if (score < _confThreshold)
+                        float score = obj * bestClassScore;
+                        if (score < conf) continue;
+
+                        float cx = (flat[rowBase] + gx) * stride;
+                        float cy = (flat[rowBase + 1] + gy) * stride;
+                        float w = MathF.Exp(flat[rowBase + 2]) * stride;
+                        float h = MathF.Exp(flat[rowBase + 3]) * stride;
+
+                        float x1 = Math.Clamp((cx - w * 0.5f - padX) * invScale, 0, origWidth);
+                        float y1 = Math.Clamp((cy - h * 0.5f - padY) * invScale, 0, origHeight);
+                        float x2 = Math.Clamp((cx + w * 0.5f - padX) * invScale, 0, origWidth);
+                        float y2 = Math.Clamp((cy + h * 0.5f - padY) * invScale, 0, origHeight);
+                        float bw = x2 - x1;
+                        float bh = y2 - y1;
+                        if (bw < 1f || bh < 1f) continue;
+
+                        boxes.Add(new Rect2d(x1, y1, bw, bh));
+                        scores.Add(score);
+                        classIds.Add(bestClassId);
+                    }
+                    else
                     {
-                        continue;
+                        obj = channelsFirst ? output[0, 4, anchorIndex] : output[0, anchorIndex, 4];
+                        if (obj < conf) continue;
+
+                        float bestClassScore = 0f;
+                        int bestClassId = 0;
+                        for (int c = 0; c < numClasses; c++)
+                        {
+                            float cls = channelsFirst ? output[0, 5 + c, anchorIndex] : output[0, anchorIndex, 5 + c];
+                            if (cls > bestClassScore)
+                            {
+                                bestClassScore = cls;
+                                bestClassId = c;
+                            }
+                        }
+
+                        float score = obj * bestClassScore;
+                        if (score < conf) continue;
+
+                        float rawCx = channelsFirst ? output[0, 0, anchorIndex] : output[0, anchorIndex, 0];
+                        float rawCy = channelsFirst ? output[0, 1, anchorIndex] : output[0, anchorIndex, 1];
+                        float rawW = channelsFirst ? output[0, 2, anchorIndex] : output[0, anchorIndex, 2];
+                        float rawH = channelsFirst ? output[0, 3, anchorIndex] : output[0, anchorIndex, 3];
+
+                        float cx = (rawCx + gx) * stride;
+                        float cy = (rawCy + gy) * stride;
+                        float w = MathF.Exp(rawW) * stride;
+                        float h = MathF.Exp(rawH) * stride;
+
+                        float x1 = Math.Clamp((cx - w * 0.5f - padX) * invScale, 0, origWidth);
+                        float y1 = Math.Clamp((cy - h * 0.5f - padY) * invScale, 0, origHeight);
+                        float x2 = Math.Clamp((cx + w * 0.5f - padX) * invScale, 0, origWidth);
+                        float y2 = Math.Clamp((cy + h * 0.5f - padY) * invScale, 0, origHeight);
+                        float bw = x2 - x1;
+                        float bh = y2 - y1;
+                        if (bw < 1f || bh < 1f) continue;
+
+                        boxes.Add(new Rect2d(x1, y1, bw, bh));
+                        scores.Add(score);
+                        classIds.Add(bestClassId);
                     }
-
-                    float rawCx = channelsFirst ? output[0, 0, anchorIndex] : output[0, anchorIndex, 0];
-                    float rawCy = channelsFirst ? output[0, 1, anchorIndex] : output[0, anchorIndex, 1];
-                    float rawW = channelsFirst ? output[0, 2, anchorIndex] : output[0, anchorIndex, 2];
-                    float rawH = channelsFirst ? output[0, 3, anchorIndex] : output[0, anchorIndex, 3];
-
-                    float cx = (rawCx + gx) * stride;
-                    float cy = (rawCy + gy) * stride;
-                    float w = MathF.Exp(rawW) * stride;
-                    float h = MathF.Exp(rawH) * stride;
-
-                    float x1 = (cx - w / 2f - padX) / scale;
-                    float y1 = (cy - h / 2f - padY) / scale;
-                    float x2 = (cx + w / 2f - padX) / scale;
-                    float y2 = (cy + h / 2f - padY) / scale;
-
-                    x1 = Math.Clamp(x1, 0, origWidth);
-                    y1 = Math.Clamp(y1, 0, origHeight);
-                    x2 = Math.Clamp(x2, 0, origWidth);
-                    y2 = Math.Clamp(y2, 0, origHeight);
-
-                    float bw = x2 - x1;
-                    float bh = y2 - y1;
-                    if (bw < 1f || bh < 1f)
-                    {
-                        continue;
-                    }
-
-                    boxes.Add(new Rect2d(x1, y1, bw, bh));
-                    scores.Add(score);
-                    classIds.Add(bestClassId);
                 }
             }
         }
@@ -519,5 +875,11 @@ public sealed class YoloOnnxDetector : IDisposable
         return kept;
     }
 
-    public void Dispose() => _session.Dispose();
+    public void Dispose()
+    {
+        _resizedMat.Dispose();
+        _paddedMat.Dispose();
+        _rgbMat.Dispose();
+        _session.Dispose();
+    }
 }

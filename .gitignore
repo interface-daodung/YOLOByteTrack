@@ -35,3 +35,4 @@ tools/mediamtx/auto.key
 *.mp4
 assets/preview.png
 tools/YOLOX/assets/
+tools/conveyor3d/out/
