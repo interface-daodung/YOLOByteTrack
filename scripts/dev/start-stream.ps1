@@ -96,7 +96,7 @@ $args = @(
     '-hide_banner', '-loglevel', 'warning',
     '-re',
     '-stream_loop', '-1',
-    '-i', $videoPath,
+    '-i', "`"$videoPath`"",
     '-an',
     '-c:v', 'libx264', '-preset', 'veryfast', '-tune', 'zerolatency',
     '-pix_fmt', 'yuv420p', '-g', '30', '-b:v', '1500k',

@@ -36,6 +36,89 @@ function argValue(name) {
 const PREVIEW_ONLY = process.argv.includes('--preview');
 const KEEP_FRAMES = process.argv.includes('--keep-frames');
 const SERVE_MODE = process.argv.includes('--serve');
+const FORCE_CPU = process.argv.includes('--cpu');
+
+const BASE_BROWSER_ARGS = [
+  '--no-sandbox',
+  '--disable-dev-shm-usage',
+  '--hide-scrollbars',
+  '--force-device-scale-factor=1',
+  '--disable-background-timer-throttling',
+];
+
+const GPU_BROWSER_ARGS = [
+  ...BASE_BROWSER_ARGS,
+  '--use-gl=angle',
+  '--use-angle=d3d11',
+  '--enable-webgl',
+  '--ignore-gpu-blocklist',
+  '--enable-gpu-rasterization',
+  '--disable-gpu-vsync',
+];
+
+const CPU_BROWSER_ARGS = [
+  ...BASE_BROWSER_ARGS,
+  '--enable-unsafe-swiftshader',
+  '--use-angle=swiftshader',
+];
+
+function isSoftwareRenderer(renderer) {
+  if (!renderer) return true;
+  return /swiftshader|llvmpipe|software|basic render driver/i.test(renderer);
+}
+
+async function detectWebGLRenderer(page) {
+  return page.evaluate(() => {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) return { ok: false, renderer: null };
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    const renderer = ext
+      ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL)
+      : gl.getParameter(gl.RENDERER);
+    return { ok: true, renderer: String(renderer || '') };
+  });
+}
+
+async function launchBrowserWithFallback() {
+  const executablePath = findEdge();
+  if (!FORCE_CPU) {
+    let browser;
+    try {
+      browser = await puppeteer.launch({
+        executablePath,
+        headless: true,
+        args: GPU_BROWSER_ARGS,
+      });
+      const probe = await browser.newPage();
+      const glInfo = await detectWebGLRenderer(probe);
+      await probe.close();
+      if (glInfo.ok && !isSoftwareRenderer(glInfo.renderer)) {
+        console.log(`[paintline3d] WebGL mode: GPU (${glInfo.renderer})`);
+        return { browser, mode: 'gpu', renderer: glInfo.renderer };
+      }
+      console.warn(
+        `[paintline3d] GPU WebGL unavailable (${glInfo.ok ? glInfo.renderer : 'no context'}), falling back to CPU (SwiftShader)`
+      );
+      await browser.close();
+    } catch (err) {
+      if (browser) await browser.close().catch(() => {});
+      console.warn(`[paintline3d] GPU launch failed (${err.message}), falling back to CPU (SwiftShader)`);
+    }
+  } else {
+    console.log('[paintline3d] WebGL mode: CPU (SwiftShader, forced by --cpu)');
+  }
+
+  const browser = await puppeteer.launch({
+    executablePath,
+    headless: true,
+    args: CPU_BROWSER_ARGS,
+  });
+  if (!FORCE_CPU) {
+    console.log('[paintline3d] WebGL mode: CPU (SwiftShader)');
+  }
+  return { browser, mode: 'cpu', renderer: 'SwiftShader' };
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -66,6 +149,18 @@ function findFfmpeg() {
     'C:\\ffmpeg\\bin\\ffmpeg.exe',
   ].filter(Boolean);
   for (const c of candidates) if (fs.existsSync(c)) return c;
+  const wingetPkgDir = process.env.LOCALAPPDATA + '\\Microsoft\\WinGet\\Packages';
+  if (fs.existsSync(wingetPkgDir)) {
+    for (const pkg of fs.readdirSync(wingetPkgDir)) {
+      if (!pkg.toLowerCase().includes('ffmpeg')) continue;
+      const pkgPath = path.join(wingetPkgDir, pkg);
+      for (const entry of fs.readdirSync(pkgPath, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        const binFfmpeg = path.join(pkgPath, entry.name, 'bin', 'ffmpeg.exe');
+        if (fs.existsSync(binFfmpeg)) return binFfmpeg;
+      }
+    }
+  }
   return 'ffmpeg';
 }
 
@@ -175,19 +270,7 @@ async function main() {
   const query = buildQueryFromOptions();
   console.log(`[paintline3d] server on http://127.0.0.1:${port} (${query || 'default camera'})`);
 
-  const browser = await puppeteer.launch({
-    executablePath: findEdge(),
-    headless: true,
-    args: [
-      '--no-sandbox',
-      '--disable-dev-shm-usage',
-      '--enable-unsafe-swiftshader',
-      '--use-angle=swiftshader',
-      '--hide-scrollbars',
-      '--force-device-scale-factor=1',
-      '--disable-background-timer-throttling',
-    ],
-  });
+  const { browser } = await launchBrowserWithFallback();
 
   try {
     const page = await browser.newPage();
@@ -229,17 +312,43 @@ async function main() {
 
     const outVideo = path.join(ROOT, 'data', 'paint_conveyor.mp4');
     fs.mkdirSync(path.dirname(outVideo), { recursive: true });
-    await run(findFfmpeg(), [
+    const ffmpegBin = findFfmpeg();
+    const baseInputArgs = [
       '-y',
       '-framerate', String(info.fps),
       '-i', path.join(FRAMES_DIR, `frame_%04d.${ext}`),
-      '-c:v', 'libx264',
-      '-preset', 'fast',
-      '-crf', '18',
-      '-pix_fmt', 'yuv420p',
-      '-movflags', '+faststart',
-      outVideo,
-    ]);
+    ];
+    let encodedWithGpu = false;
+    if (!FORCE_CPU) {
+      try {
+        console.log('[paintline3d] encoding video with GPU (h264_nvenc)...');
+        await run(ffmpegBin, [
+          ...baseInputArgs,
+          '-c:v', 'h264_nvenc',
+          '-preset', 'p4',
+          '-cq', '19',
+          '-pix_fmt', 'yuv420p',
+          '-movflags', '+faststart',
+          outVideo,
+        ]);
+        encodedWithGpu = true;
+      } catch (err) {
+        if (err && err.code === 'ENOENT') throw err;
+        console.warn('[paintline3d] h264_nvenc unavailable, falling back to CPU (libx264)');
+      }
+    }
+    if (!encodedWithGpu) {
+      console.log('[paintline3d] encoding video with CPU (libx264)...');
+      await run(ffmpegBin, [
+        ...baseInputArgs,
+        '-c:v', 'libx264',
+        '-preset', 'fast',
+        '-crf', '18',
+        '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart',
+        outVideo,
+      ]);
+    }
     console.log(`[paintline3d] video   -> ${path.relative(ROOT, outVideo)} (${(fs.statSync(outVideo).size / 1024 / 1024).toFixed(1)} MB)`);
   } finally {
     await browser.close();

@@ -1,15 +1,15 @@
 {
   "preset": "front_line",
   "pos": [
-    0,
-    1.56,
-    2.75
+    0.029,
+    1.855,
+    -2.044
   ],
   "target": [
     0,
     1.54,
     0
   ],
-  "fov": 49,
-  "palette": "mixed"
+  "fov": 42,
+  "palette": "pearl"
 }

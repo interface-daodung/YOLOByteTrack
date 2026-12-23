@@ -165,8 +165,10 @@ async function main() {
     args: [
       '--no-sandbox',
       '--disable-dev-shm-usage',
-      '--enable-unsafe-swiftshader',
-      '--use-angle=swiftshader',
+      '--enable-webgl',
+      '--ignore-gpu-blocklist',
+      '--use-gl=angle',
+      '--use-angle=d3d11',
       '--hide-scrollbars',
       '--force-device-scale-factor=1',
       '--disable-background-timer-throttling',
@@ -194,16 +196,31 @@ async function main() {
     const valSet = new Set();
     while (valSet.size < valCount) valSet.add(Math.floor(rng() * count));
 
+    const twoCam = process.argv.includes('--two-cam');
+    const TWO_CAM_PRESETS = [
+      { pos: [-0.293, 1.75, -1.963], target: [0, 1.54, 0], fov: 42 },
+      { pos: [0, 1.58, 1.9], target: [0, 1.58, 0], fov: 42 },
+    ];
+
     const started = Date.now();
     for (let i = 0; i < count; i++) {
       const split = valSet.has(i) ? 'val' : 'train';
-      const isLine = rng() < lineRatio;
-      const isNegative = rng() < negativeRatio;
-      const palette = pickPalette(rng);
+      const isLine = twoCam ? true : rng() < lineRatio;
+      const isNegative = twoCam ? false : rng() < negativeRatio;
+      const palette = twoCam ? 'cream' : pickPalette(rng);
       const t = rand(rng, 0, 10);
 
       let camera;
-      if (isLine) {
+      if (twoCam) {
+        const p = TWO_CAM_PRESETS[i % 2];
+        const posJit = 0.02;
+        const tgtJit = 0.015;
+        camera = {
+          pos: p.pos.map((v) => +(v + rand(rng, -posJit, posJit)).toFixed(4)),
+          target: p.target.map((v) => +(v + rand(rng, -tgtJit, tgtJit)).toFixed(4)),
+          fov: +(p.fov + rand(rng, -0.5, 0.5)).toFixed(2),
+        };
+      } else if (isLine) {
         const preset = pick(rng, linePresets);
         const p = await page.evaluate((key) => window.__DATASET.presets[key], preset);
         const posJit = 0.09;
