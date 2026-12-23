@@ -1,7 +1,7 @@
 {
   "preset": "front_line",
   "pos": [
-    -0.30,
+    -0.3,
     2.15,
     -1.75
   ],
@@ -11,5 +11,9 @@
     0
   ],
   "fov": 44,
-  "palette": "cream"
+  "palette": "cream",
+  "finish": "metallic",
+  "quality": "ultra",
+  "ss": 1.5,
+  "rt": true
 }

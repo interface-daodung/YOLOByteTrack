@@ -2,9 +2,10 @@
 //
 // Usage:
 //   node tools/paintline3d/render.mjs                  # render data/paint_conveyor.mp4
-//   node tools/paintline3d/render.mjs --preview        # render assets/paint_conveyor_preview.png only
+//   node tools/paintline3d/render.mjs --preview        # render assets/paint_conveyor_preview.jpg only
+//   node tools/paintline3d/render.mjs --two-cam        # render Cam 1 + Cam 2 synchronized MP4s
 //   node tools/paintline3d/render.mjs --serve [8095]   # interactive 3D camera placement UI
-//   node tools/paintline3d/render.mjs --preset side_close
+//   node tools/paintline3d/render.mjs --preset side_close --quality ultra --finish gloss --ss 1.5
 //   node tools/paintline3d/render.mjs --pos "0,1.5,2.15" --target "0,1.42,0" --fov 42
 
 import http from 'node:http';
@@ -18,8 +19,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
 const NODE_MODULES = path.join(__dirname, 'node_modules');
 const ASSETS_DIR = path.join(ROOT, 'assets');
-const OUT = path.join(__dirname, 'out');
-const FRAMES_DIR = path.join(OUT, 'frames');
+const FRAMES_DIR = path.join(__dirname, 'out', 'frames');
 const CAMERA_CFG_PATH = path.join(__dirname, 'camera.json');
 
 const require = createRequire(path.join(__dirname, 'package.json'));
@@ -37,6 +37,7 @@ const PREVIEW_ONLY = process.argv.includes('--preview');
 const KEEP_FRAMES = process.argv.includes('--keep-frames');
 const SERVE_MODE = process.argv.includes('--serve');
 const FORCE_CPU = process.argv.includes('--cpu');
+const TWO_CAM = process.argv.includes('--two-cam');
 
 const BASE_BROWSER_ARGS = [
   '--no-sandbox',
@@ -126,6 +127,7 @@ const MIME = {
   '.mjs': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
+  '.jpg': 'image/jpeg',
   '.glb': 'model/gltf-binary',
 };
 
@@ -242,6 +244,13 @@ function buildQueryFromOptions() {
   const target = argValue('--target') || (Array.isArray(cfg.target) ? cfg.target.join(',') : null);
   const fov = argValue('--fov') || (cfg.fov ? String(cfg.fov) : null);
   const palette = argValue('--palette') || cfg.palette;
+  const quality = argValue('--quality') || cfg.quality || 'ultra';
+  const ss = argValue('--ss') || cfg.ss;
+  const finish = argValue('--finish') || cfg.finish || 'metallic';
+  const postfx = argValue('--postfx') || cfg.postfx;
+  const rt = argValue('--rt') || cfg.rt;
+  const width = argValue('--width') || cfg.width || '2560';
+  const height = argValue('--height') || cfg.height || '1440';
 
   const q = new URLSearchParams();
   if (preset) q.set('preset', preset);
@@ -249,39 +258,33 @@ function buildQueryFromOptions() {
   if (target) q.set('target', target);
   if (fov) q.set('fov', fov);
   if (palette) q.set('palette', palette);
+  q.set('quality', quality);
+  if (ss) q.set('ss', ss);
+  q.set('finish', finish);
+  if (postfx != null) q.set('postfx', postfx);
+  if (rt != null) q.set('rt', rt);
+  q.set('w', width);
+  q.set('h', height);
   return q.toString();
 }
 
-async function main() {
-  if (SERVE_MODE) {
-    const requestedPort = Number(argValue('--serve') || 8095);
-    const { port } = await startServer(requestedPort);
-    const q = buildQueryFromOptions();
-    const url = `http://127.0.0.1:${port}/?ui=1${q ? '&' + q : ''}`;
-    console.log(`[paintline3d] Interactive 3D camera studio running at: ${url}`);
-    console.log('[paintline3d] Press Ctrl+C to stop.');
-    return;
-  }
-
+function clearFrames() {
   fs.mkdirSync(FRAMES_DIR, { recursive: true });
   for (const f of fs.readdirSync(FRAMES_DIR)) fs.rmSync(path.join(FRAMES_DIR, f), { force: true });
+}
 
-  const { server, port } = await startServer(0);
-  const query = buildQueryFromOptions();
-  console.log(`[paintline3d] server on http://127.0.0.1:${port} (${query || 'default camera'})`);
-
+async function renderPass({ port, query, outVideo, previewPath, viewport }) {
   const { browser } = await launchBrowserWithFallback();
-
   try {
     const page = await browser.newPage();
     page.on('console', (m) => console.log('[page]', m.text()));
     page.on('pageerror', (e) => console.error('[pageerror]', e.message));
-    await page.setViewport({ width: 1280, height: 720, deviceScaleFactor: 1 });
+    await page.setViewport({ width: viewport.width, height: viewport.height, deviceScaleFactor: 1 });
     await page.goto(`http://127.0.0.1:${port}/index.html${query ? '?' + query : ''}`, {
       waitUntil: 'load',
       timeout: 60000,
     });
-    await page.waitForFunction('window.__ready === true', { timeout: 120000 });
+    await page.waitForFunction('window.__ready === true', { timeout: 180000 });
 
     const info = await page.evaluate(() => window.__SCENE);
     console.log(`[paintline3d] scene: ${info.frames} frames @ ${info.fps} fps (${info.duration}s)`);
@@ -302,18 +305,14 @@ async function main() {
     }
     console.log(`[paintline3d] frames done in ${((Date.now() - started) / 1000).toFixed(1)}s`);
 
-    const previewPath = path.join(ASSETS_DIR, `paint_conveyor_preview.${ext}`);
-    fs.copyFileSync(path.join(FRAMES_DIR, `frame_0000.${ext}`), previewPath);
-    console.log(`[paintline3d] preview -> ${path.relative(ROOT, previewPath)}`);
-
-    if (PREVIEW_ONLY) {
-      return;
+    if (previewPath) {
+      fs.mkdirSync(path.dirname(previewPath), { recursive: true });
+      fs.copyFileSync(path.join(FRAMES_DIR, `frame_0000.${ext}`), previewPath);
+      console.log(`[paintline3d] preview -> ${path.relative(ROOT, previewPath)}`);
     }
 
-    const outArg = argValue('--out');
-    const outVideo = outArg
-      ? (path.isAbsolute(outArg) ? outArg : path.resolve(ROOT, outArg))
-      : path.join(ROOT, 'data', 'paint_conveyor.mp4');
+    if (PREVIEW_ONLY) return;
+
     fs.mkdirSync(path.dirname(outVideo), { recursive: true });
     const ffmpegBin = findFfmpeg();
     const baseInputArgs = [
@@ -324,12 +323,13 @@ async function main() {
     let encodedWithGpu = false;
     if (!FORCE_CPU) {
       try {
-        console.log('[paintline3d] encoding video with GPU (h264_nvenc)...');
+        console.log('[paintline3d] encoding video with GPU (h264_nvenc, high quality)...');
         await run(ffmpegBin, [
           ...baseInputArgs,
           '-c:v', 'h264_nvenc',
-          '-preset', 'p4',
-          '-cq', '19',
+          '-preset', 'p5',
+          '-cq', '16',
+          '-profile:v', 'high',
           '-pix_fmt', 'yuv420p',
           '-movflags', '+faststart',
           outVideo,
@@ -341,12 +341,13 @@ async function main() {
       }
     }
     if (!encodedWithGpu) {
-      console.log('[paintline3d] encoding video with CPU (libx264)...');
+      console.log('[paintline3d] encoding video with CPU (libx264, high quality)...');
       await run(ffmpegBin, [
         ...baseInputArgs,
         '-c:v', 'libx264',
-        '-preset', 'fast',
-        '-crf', '18',
+        '-preset', 'slow',
+        '-crf', '16',
+        '-profile:v', 'high',
         '-pix_fmt', 'yuv420p',
         '-movflags', '+faststart',
         outVideo,
@@ -355,6 +356,58 @@ async function main() {
     console.log(`[paintline3d] video   -> ${path.relative(ROOT, outVideo)} (${(fs.statSync(outVideo).size / 1024 / 1024).toFixed(1)} MB)`);
   } finally {
     await browser.close();
+  }
+}
+
+async function main() {
+  if (SERVE_MODE) {
+    const requestedPort = Number(argValue('--serve') || 8095);
+    const { port } = await startServer(requestedPort);
+    const q = buildQueryFromOptions();
+    const url = `http://127.0.0.1:${port}/?ui=1${q ? '&' + q : ''}`;
+    console.log(`[paintline3d] Interactive 3D camera studio running at: ${url}`);
+    console.log('[paintline3d] Press Ctrl+C to stop.');
+    return;
+  }
+
+  const width = parseInt(argValue('--width') || '2560', 10);
+  const height = parseInt(argValue('--height') || '1440', 10);
+  const viewport = { width, height };
+  const outArg = argValue('--out');
+  const defaultPreview = path.join(ASSETS_DIR, `paint_conveyor_preview.${PREVIEW_ONLY ? 'png' : 'jpg'}`);
+
+  const { server, port } = await startServer(0);
+  try {
+    if (TWO_CAM) {
+      const cams = [
+        { name: 'cam1', preset: 'front_line', pos: [-0.30, 2.15, -1.75], target: [0, 1.54, 0], fov: 44 },
+        { name: 'cam2', preset: 'front_line_close', pos: [0.30, 2.15, 1.75], target: [0, 1.54, 0], fov: 44 },
+      ];
+      for (let idx = 0; idx < cams.length; idx++) {
+        const c = cams[idx];
+        clearFrames();
+        const q = new URLSearchParams(buildQueryFromOptions());
+        q.set('preset', c.preset);
+        q.set('pos', c.pos.join(','));
+        q.set('target', c.target.join(','));
+        q.set('fov', String(c.fov));
+        const outVideo = outArg
+          ? (path.isAbsolute(outArg) ? outArg : path.resolve(ROOT, outArg)).replace(/\.mp4$/i, `_${c.name}.mp4`)
+          : path.join(ROOT, 'data', `paint_conveyor_${c.name}.mp4`);
+        const previewPath = idx === 0 ? defaultPreview : null;
+        console.log(`[paintline3d] === ${c.name} (${q.toString()}) ===`);
+        await renderPass({ port, query: q.toString(), outVideo, previewPath, viewport });
+      }
+    } else {
+      clearFrames();
+      const query = buildQueryFromOptions();
+      console.log(`[paintline3d] server on http://127.0.0.1:${port} (${query || 'default camera'})`);
+      const outVideo = outArg
+        ? (path.isAbsolute(outArg) ? outArg : path.resolve(ROOT, outArg))
+        : path.join(ROOT, 'data', 'paint_conveyor.mp4');
+      await renderPass({ port, query, outVideo, previewPath: defaultPreview, viewport });
+    }
+  } finally {
     server.close();
   }
 

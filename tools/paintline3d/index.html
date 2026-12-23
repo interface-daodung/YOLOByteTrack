@@ -2,6 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8">
+  <link rel="icon" href="data:,">
   <title>PaintLine 3D - Dây chuyền treo sơn & Đặt Camera ảo</title>
   <style>
     * { box-sizing: border-box; }
@@ -96,6 +97,17 @@
         <option value="mixed">Nhiều màu (Đỏ / Xanh / Kem / Xám)</option>
       </select>
 
+      <label><span>Chất liệu sơn (Clearcoat)</span></label>
+      <select id="finishSel">
+        <option value="metallic">Kim loại ánh kim (Metal flake + Clearcoat)</option>
+        <option value="gloss">Bóng gương (Sơn xe máy)</option>
+        <option value="semiGloss">Bóng mờ (Semi-gloss)</option>
+        <option value="matte">Mờ (Matte)</option>
+      </select>
+
+      <label><span>Siêu mẫu / độ sắc nét (SSAA)</span><span id="ssVal">1.5x</span></label>
+      <input id="ssRange" type="range" min="1" max="2" step="0.25" value="1.5">
+
       <div class="row">
         <button id="playBtn">Tạm dừng</button>
         <button id="resetBtn">Reset góc</button>
@@ -127,18 +139,27 @@
       return nums.length === 3 && nums.every(Number.isFinite) ? nums : null;
     };
 
-    const app = await init(document.getElementById('c'), {
+    const canvasEl = document.getElementById('c');
+    canvasEl.width = Number(params.get('w') || 1280);
+    canvasEl.height = Number(params.get('h') || 720);
+
+    const app = await init(canvasEl, {
       preset: params.get('preset') || 'front_line',
       pos: parseVec(params.get('pos')),
       target: parseVec(params.get('target')),
       fov: params.get('fov') ? Number(params.get('fov')) : undefined,
       palette: params.get('palette') || 'cream',
+      quality: params.get('quality') || 'ultra',
+      superSample: params.get('ss') ? Number(params.get('ss')) : undefined,
+      paintFinish: params.get('finish') || 'metallic',
+      postfx: params.get('postfx') != null ? params.get('postfx') === '1' || params.get('postfx') === 'true' : undefined,
+      raytrace: params.get('rt') != null ? params.get('rt') === '1' || params.get('rt') === 'true' : undefined,
     });
 
     window.__SCENE = { fps: app.fps, duration: app.duration, frames: app.frames };
     window.__renderAt = (t, fmt = 'image/png') => {
       app.renderAt(t);
-      return app.canvas.toDataURL(fmt, 0.95).split(',')[1];
+      return app.canvas.toDataURL(fmt, 0.97).split(',')[1];
     };
     window.__setCamera = (pos, target, fov) => {
       app.setCamera(pos, target, fov);
@@ -157,6 +178,9 @@
       const fovRange = document.getElementById('fovRange');
       const fovVal = document.getElementById('fovVal');
       const paletteSel = document.getElementById('paletteSel');
+      const finishSel = document.getElementById('finishSel');
+      const ssRange = document.getElementById('ssRange');
+      const ssVal = document.getElementById('ssVal');
       const playBtn = document.getElementById('playBtn');
       const resetBtn = document.getElementById('resetBtn');
       const saveBtn = document.getElementById('saveBtn');
@@ -175,6 +199,8 @@
         target: [round3(controls.target.x), round3(controls.target.y), round3(controls.target.z)],
         fov: Math.round(app.camera.fov),
         palette: paletteSel.value,
+        finish: finishSel.value,
+        ss: Number(ssRange.value),
       });
 
       const refreshReadout = () => {
@@ -222,6 +248,18 @@
         refreshReadout();
       };
 
+      finishSel.onchange = () => {
+        app.setPaintFinish(finishSel.value);
+        refreshReadout();
+      };
+
+      ssRange.oninput = () => {
+        const v = Number(ssRange.value);
+        ssVal.textContent = `${v.toFixed(2)}x`;
+        app.setQuality({ superSample: v });
+        refreshReadout();
+      };
+
       playBtn.onclick = () => {
         playing = !playing;
         playBtn.textContent = playing ? 'Tạm dừng' : 'Chạy tiếp';
@@ -244,6 +282,9 @@
         }
       };
 
+      finishSel.value = params.get('finish') || 'metallic';
+      ssRange.value = String(app.postfx.scale || 1.5);
+      ssVal.textContent = `${Number(ssRange.value).toFixed(2)}x`;
       applyPreset(activePreset);
 
       const tick = (now) => {

@@ -16,7 +16,7 @@ Mở trình duyệt tại `http://127.0.0.1:8095/?ui=1`:
 
 ## 2. Render video `data/paint_conveyor.mp4`
 
-Video mặc định dùng camera chính diện `front_line`, 55 s @ 60 fps và **lặp khép kín**:
+Video mặc định dùng camera chính diện `front_line`, 55 s @ 30 fps và **lặp khép kín**:
 11 loại linh kiện × 2 chùm/vòng, mỗi chùm 8 cái cùng loại treo 2 tầng trên/dưới (4 cái/tầng)
 nên mỗi loại đi qua tâm màn hình đúng 2 lần. Muốn đổi bố trí, sửa các hằng số đầu
 `scene.js` (`PARTS_PER_TIER`, `CLUSTER_TIERS`, `CLUSTERS_PER_TYPE`, `RACK_SPACING`, `SECONDS_PER_CLUSTER`).
@@ -27,7 +27,44 @@ node tools/paintline3d/render.mjs
 node tools/paintline3d/render.mjs --preview
 # hoặc chỉ định trực tiếp góc cam qua CLI:
 node tools/paintline3d/render.mjs --preset side_close --palette cream
+# render đồng bộ 2 góc đối diện (Cam 1 + Cam 2) thành 2 file:
+node tools/paintline3d/render.mjs --two-cam
 ```
+
+### Chế độ render siêu thực (Metallic / Clearcoat / QHD / RT-like)
+
+`scene.js` dùng `MeshPhysicalMaterial` + **clearcoat** + **metal-flake normal map**
+(zero-UV safe) cho sơn kim loại ánh kim, IBL (`RoomEnvironment` qua `PMREMGenerator`),
+đổ bóng `PCFShadowMap` 4096×4096 (`radius = 3.0`, bias mỏng cho vỏ mảnh), 3-point lighting
++ `RectAreaLight` trần, môi trường xưởng chi tiết 2 phía (tường panel + bump, cột bê tông
+có bệ/mặt bích, ốp gạch men chân tường, dầm mái, ống, thảm cáp, pallet, sàn epoxy có lưới
+tile + bump). Dọc mỗi tường là các ô cửa sổ thật: khung thép dày, **kính dày hơi đục**
+(frosted overlay) nhìn ra **ảnh phố bên ngoài** (2 ảnh luân phiên từng ô) + lan can ban công
+sắt. Một **DirectionalLight mặt trời** ấm chiếu xiên qua cửa sổ tạo vệt nắng và bóng đổ
+trên sàn/linh kiện (tường & trần dùng shadow proxy ở layer riêng nên nắng chỉ lọt qua ô
+cửa), kèm các **tia nắng god-ray** mờ. Sàn dùng `Reflector`
+để **phản chiếu phẳng thời gian thực** (mô phỏng ray tracing trên WebGL — WebGL không
+chạy được RTX ray tracing thật) kết hợp `postfx.js`: **SSAA + MSAA 4x + FXAA-like
+(khử răng cưa) + unsharp + ACES + bloom + split-tone teal/warm + vignette**
+(tông tối, sâu và đậm hơn).
+
+| Tham số | Ý nghĩa | Mặc định |
+|---|---|---|
+| `--quality ultra\|high\|draft` | `ultra`: SSAA 1.5x + PostFX + Reflector; `draft`: tắt PostFX (nhanh) | `ultra` |
+| `--ss 1.5` | Hệ số siêu mẫu (1.0 → 2.0) | `1.5` |
+| `--finish metallic\|gloss\|semiGloss\|matte` | `metallic` = kim loại ánh kim + clearcoat; `gloss` = bóng gương | `metallic` |
+| `--postfx 1\|0` | Bật/tắt hậu xử lý | bật |
+| `--rt 1\|0` | Bật/tắt phản chiếu sàn (Reflector) | bật ở `ultra` |
+| `--width 2560 --height 1440` | Độ phân giải output | `2560×1440` (QHD 2K) |
+| `--two-cam` | Xuất `paint_conveyor_cam1.mp4` + `paint_conveyor_cam2.mp4` | — |
+
+Lệnh đã dùng để render bản QHD 2K siêu thực 2 góc (giữ nguyên tọa độ Cam 1 / Cam 2):
+
+```powershell
+node tools/paintline3d/render.mjs --two-cam --quality ultra --ss 1.5 --finish metallic --palette cream --width 2560 --height 1440
+```
+
+`render_dataset.mjs` cũng nhận `--realistic` (tương đương `--quality ultra`), `--ss`, `--finish`, `--postfx`.
 
 ## 3. Sinh dataset 11 class & train model detect linh kiện
 

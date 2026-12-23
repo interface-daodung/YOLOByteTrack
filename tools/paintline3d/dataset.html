@@ -2,6 +2,7 @@
 <html lang="vi">
 <head>
   <meta charset="utf-8">
+  <link rel="icon" href="data:,">
   <title>PaintLine 3D - Synthetic Moto Parts Dataset</title>
   <style>
     html, body { margin: 0; padding: 0; background: #0d1117; overflow: hidden; }
@@ -28,7 +29,17 @@
     canvas.width = width;
     canvas.height = height;
 
-    const app = await init(canvas, { preset: 'side_wide', palette: 'cream' });
+    const app = await init(canvas, {
+      preset: 'side_wide',
+      palette: 'cream',
+      quality: params.get('quality') || 'high',
+      superSample: params.get('ss') ? Number(params.get('ss')) : undefined,
+      paintFinish: params.get('finish') || 'gloss',
+      postfx: params.get('postfx') != null
+        ? params.get('postfx') === '1' || params.get('postfx') === 'true'
+        : undefined,
+      raytrace: params.get('rt') === '1' || params.get('rt') === 'true',
+    });
 
     // Apply one fully specified synthetic shot, render it, and return both the
     // image (JPEG base64) and the tight 2D boxes projected from the 3D parts.

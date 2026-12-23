@@ -144,7 +144,12 @@ async function main() {
   const seed = parseInt(argValue('--seed') || '42', 10);
   const lineRatio = parseFloat(argValue('--line-ratio') || '0.7');
   const negativeRatio = parseFloat(argValue('--negatives') || '0.04');
-  const jpegQuality = parseFloat(argValue('--jpeg-quality') || '0.92');
+  const jpegQuality = parseFloat(argValue('--jpeg-quality') || '0.95');
+  const quality = argValue('--quality') || 'high';
+  const ss = argValue('--ss');
+  const finish = argValue('--finish') || 'gloss';
+  const postfx = argValue('--postfx');
+  const realistic = process.argv.includes('--realistic');
 
   const rng = mulberry32(seed);
   const dirs = {
@@ -183,7 +188,12 @@ async function main() {
     const page = await browser.newPage();
     page.on('pageerror', (e) => console.error('[pageerror]', e.message));
     await page.setViewport({ width, height, deviceScaleFactor: 1 });
-    await page.goto(`http://127.0.0.1:${port}/dataset.html?w=${width}&h=${height}`, {
+    const renderQuery = new URLSearchParams({ w: String(width), h: String(height) });
+    renderQuery.set('quality', realistic ? 'ultra' : quality);
+    if (ss) renderQuery.set('ss', ss);
+    renderQuery.set('finish', finish);
+    if (postfx != null) renderQuery.set('postfx', postfx);
+    await page.goto(`http://127.0.0.1:${port}/dataset.html?${renderQuery.toString()}`, {
       waitUntil: 'load',
       timeout: 60000,
     });
