@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Moto Parts 3D — 11 Classes Preview & GLB Export</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #f3f5f8; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: #1d2430; }
+    #wrap { width: 1600px; height: 1200px; position: relative; background: #f3f5f8; }
+    canvas#gl { width: 1600px; height: 1200px; display: block; }
+    #labels { position: absolute; inset: 0; pointer-events: none; }
+    .cell-label {
+      position: absolute;
+      font-size: 15px;
+      font-weight: 700;
+      color: #1c2430;
+      background: rgba(255, 255, 255, 0.88);
+      padding: 4px 10px;
+      border-radius: 6px;
+      border: 1px solid #d5dce6;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.06);
+    }
+    .cell-label span.id {
+      color: #0b63ce;
+      margin-right: 6px;
+    }
+    #title-bar {
+      position: absolute;
+      top: 14px;
+      left: 24px;
+      right: 24px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 20px;
+      font-weight: 700;
+      color: #111827;
+    }
+    #title-bar small { font-size: 13px; font-weight: 500; color: #4b5563; }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/node_modules/three/build/three.module.js",
+      "three/addons/": "/node_modules/three/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <div id="wrap">
+    <canvas id="gl" width="1600" height="1200"></canvas>
+    <div id="title-bar">
+      <div>YOLOByteTrack — 11 Motorcycle Body Parts (9 Base + 2 Mirrored LH/RH)</div>
+      <small>3D Procedural GLB Models for YOLOX-S Synthetic Dataset</small>
+    </div>
+    <div id="labels"></div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'three';
+    import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+    import { MOTO_PART_CLASSES, createMotoPart } from './parts.js';
+
+    const W = 1600;
+    const H = 1200;
+    const COLS = 4;
+    const ROWS = 3;
+
+    const canvas = document.getElementById('gl');
+    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, preserveDrawingBuffer: true });
+    renderer.setSize(W, H, false);
+    renderer.setPixelRatio(1);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.08;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.setScissorTest(true);
+
+    const labelsEl = document.getElementById('labels');
+    const exporter = new GLTFExporter();
+
+    function exportGLB(object) {
+      return new Promise((resolve, reject) => {
+        exporter.parse(
+          object,
+          (result) => {
+            const bytes = new Uint8Array(result);
+            let bin = '';
+            const chunk = 0x8000;
+            for (let i = 0; i < bytes.length; i += chunk) {
+              bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+            }
+            resolve(btoa(bin));
+          },
+          (err) => reject(err),
+          { binary: true }
+        );
+      });
+    }
+
+    function makeCellScene(part) {
+      const scene = new THREE.Scene();
+      scene.background = new THREE.Color(0xf3f5f8);
+
+      const hemi = new THREE.HemisphereLight(0xffffff, 0x9aa5b4, 1.15);
+      scene.add(hemi);
+
+      const key = new THREE.DirectionalLight(0xffffff, 1.75);
+      key.position.set(1.2, 2.0, 1.8);
+      key.castShadow = true;
+      key.shadow.mapSize.set(512, 512);
+      scene.add(key);
+
+      const rim = new THREE.DirectionalLight(0xdbeafe, 0.75);
+      rim.position.set(-1.5, 1.0, -1.2);
+      scene.add(rim);
+
+      const floor = new THREE.Mesh(
+        new THREE.PlaneGeometry(2, 2),
+        new THREE.ShadowMaterial({ opacity: 0.14 })
+      );
+      floor.rotation.x = -Math.PI / 2;
+      floor.receiveShadow = true;
+      scene.add(floor);
+
+      scene.add(part);
+      return scene;
+    }
+
+    const exported = [];
+
+    window.runAll = async () => {
+      const topPad = 48;
+      const cellW = Math.floor(W / COLS);
+      const cellH = Math.floor((H - topPad) / ROWS);
+
+      for (let idx = 0; idx < MOTO_PART_CLASSES.length; idx++) {
+        const cls = MOTO_PART_CLASSES[idx];
+        const part = createMotoPart(cls.id);
+
+        // Export GLB before rotating for preview
+        const b64 = await exportGLB(part);
+        exported.push({ id: cls.id, name: cls.name, file: cls.file, base64: b64 });
+
+        // Slight 3/4 rotation for clear 3D inspection
+        part.rotation.y = (cls.id === 4) ? -0.45 : (cls.id === 6 || cls.id === 8 ? -0.38 : 0.35);
+
+        const col = idx % COLS;
+        const row = Math.floor(idx / COLS);
+        const vx = col * cellW;
+        const vy = H - topPad - (row + 1) * cellH;
+
+        const box = new THREE.Box3().setFromObject(part);
+        const size = new THREE.Vector3();
+        const center = new THREE.Vector3();
+        box.getSize(size);
+        box.getCenter(center);
+
+        const maxDim = Math.max(size.x, size.y, size.z);
+        const cam = new THREE.PerspectiveCamera(34, cellW / cellH, 0.05, 10);
+        const dist = (maxDim * 1.48) / Math.tan((34 * Math.PI) / 360);
+        cam.position.set(center.x, center.y + maxDim * 0.22, center.z + dist * 0.62);
+        cam.lookAt(center);
+
+        const scene = makeCellScene(part);
+        renderer.setViewport(vx, vy, cellW, cellH);
+        renderer.setScissor(vx, vy, cellW, cellH);
+        renderer.render(scene, cam);
+
+        const lbl = document.createElement('div');
+        lbl.className = 'cell-label';
+        lbl.style.left = `${vx + 14}px`;
+        lbl.style.top = `${topPad + row * cellH + 8}px`;
+        lbl.innerHTML = `<span class="id">[${cls.id}]</span>${cls.name}`;
+        labelsEl.appendChild(lbl);
+      }
+
+      return exported;
+    };
+  </script>
+</body>
+</html>

@@ -1,8 +1,0 @@
-# Cấu hình dataset chuẩn YOLO để train lại model sản phẩm trên băng chuyền
-path: ../data/dataset   # Thư mục gốc chứa images/ và labels/
-train: images/train
-val: images/val
-
-# Danh sách nhãn sản phẩm (chỉnh sửa theo sản phẩm thực tế của bạn)
-names:
-  0: product

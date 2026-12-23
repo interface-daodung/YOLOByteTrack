@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>PaintLine 3D - Dây chuyền treo sơn & Đặt Camera ảo</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; background: #0f1419; color: #e6edf3;
+      font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+      overflow: hidden;
+    }
+    body.headless canvas { display: block; width: 1280px; height: 720px; }
+    body.ui-mode {
+      display: flex; width: 100vw; height: 100vh;
+    }
+    body.ui-mode .viewport {
+      flex: 1; display: flex; align-items: center; justify-content: center;
+      background: #0b0f14; position: relative; padding: 12px;
+    }
+    body.ui-mode canvas {
+      max-width: 100%; max-height: 100%; aspect-ratio: 16/9;
+      border-radius: 8px; box-shadow: 0 12px 40px rgba(0,0,0,0.6);
+      border: 1px solid #26303d;
+    }
+    .panel {
+      display: none; width: 340px; background: #161b22; border-left: 1px solid #2b3440;
+      padding: 16px; overflow-y: auto; flex-direction: column; gap: 14px;
+    }
+    body.ui-mode .panel { display: flex; }
+    h2 { margin: 0; font-size: 15px; color: #f0b429; letter-spacing: 0.3px; }
+    .sub { font-size: 12px; color: #8b949e; line-height: 1.4; }
+    .group {
+      background: #1c232d; border: 1px solid #2b3440; border-radius: 8px;
+      padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+    }
+    .group-title { font-size: 12px; font-weight: 600; color: #c9d1d9; text-transform: uppercase; letter-spacing: 0.5px; }
+    button {
+      background: #242e3b; color: #e6edf3; border: 1px solid #354254;
+      border-radius: 6px; padding: 7px 10px; font-size: 12px; cursor: pointer;
+      text-align: left; transition: background 0.15s, border-color 0.15s;
+    }
+    button:hover { background: #2d3a4b; border-color: #58a6ff; }
+    button.active { background: #1f3b5c; border-color: #58a6ff; color: #fff; }
+    button.primary {
+      background: #d99b16; border-color: #f0b429; color: #111; font-weight: 600; text-align: center;
+    }
+    button.primary:hover { background: #eab12e; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row > button { flex: 1; text-align: center; }
+    label { font-size: 12px; color: #9da7b3; display: flex; justify-content: space-between; }
+    input[type="range"] { width: 100%; accent-color: #f0b429; }
+    select {
+      width: 100%; background: #242e3b; color: #e6edf3; border: 1px solid #354254;
+      border-radius: 6px; padding: 6px 8px; font-size: 12px;
+    }
+    pre {
+      margin: 0; background: #0d1117; border: 1px solid #2b3440; border-radius: 6px;
+      padding: 8px; font-size: 11px; color: #79c0ff; overflow-x: auto;
+    }
+    .status { font-size: 12px; color: #3fb950; min-height: 16px; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/node_modules/three/build/three.module.js",
+        "three/addons/": "/node_modules/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body class="headless">
+  <div class="viewport">
+    <canvas id="c" width="1280" height="720"></canvas>
+  </div>
+  <aside class="panel">
+    <div>
+      <h2>Dây chuyền treo sơn 3D</h2>
+      <div class="sub">Kéo chuột trái để xoay cam, chuột phải để dịch chuyển, cuộn để zoom.</div>
+    </div>
+
+    <div class="group">
+      <div class="group-title">Vị trí đặt Camera (Presets)</div>
+      <div id="presets"></div>
+    </div>
+
+    <div class="group">
+      <div class="group-title">Thông số ống kính & Chuyền</div>
+      <label><span>Góc nhìn (FOV)</span><span id="fovVal">44°</span></label>
+      <input id="fovRange" type="range" min="24" max="75" value="44">
+
+      <label><span>Màu sơn phôi</span></label>
+      <select id="paletteSel">
+        <option value="cream">Trắng kem (như ảnh thực tế)</option>
+        <option value="pearl">Bạc ngọc trai</option>
+        <option value="mixed">Nhiều màu (Đỏ / Xanh / Kem / Xám)</option>
+      </select>
+
+      <div class="row">
+        <button id="playBtn">Tạm dừng</button>
+        <button id="resetBtn">Reset góc</button>
+      </div>
+    </div>
+
+    <div class="group">
+      <div class="group-title">Tọa độ Camera hiện tại</div>
+      <pre id="camJson"></pre>
+      <button id="saveBtn" class="primary">Lưu làm góc Cam cho RTSP (camera.json)</button>
+      <div id="saveStatus" class="status"></div>
+    </div>
+  </aside>
+
+  <script type="module">
+    import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+    import { init, CAMERA_PRESETS } from './scene.js';
+
+    const params = new URLSearchParams(location.search);
+    const uiMode = params.get('ui') === '1';
+    if (uiMode) {
+      document.body.classList.remove('headless');
+      document.body.classList.add('ui-mode');
+    }
+
+    const parseVec = (str) => {
+      if (!str) return null;
+      const nums = str.split(',').map(Number);
+      return nums.length === 3 && nums.every(Number.isFinite) ? nums : null;
+    };
+
+    const app = await init(document.getElementById('c'), {
+      preset: params.get('preset') || 'front_line',
+      pos: parseVec(params.get('pos')),
+      target: parseVec(params.get('target')),
+      fov: params.get('fov') ? Number(params.get('fov')) : undefined,
+      palette: params.get('palette') || 'cream',
+    });
+
+    window.__SCENE = { fps: app.fps, duration: app.duration, frames: app.frames };
+    window.__renderAt = (t, fmt = 'image/png') => {
+      app.renderAt(t);
+      return app.canvas.toDataURL(fmt, 0.95).split(',')[1];
+    };
+    window.__setCamera = (pos, target, fov) => {
+      app.setCamera(pos, target, fov);
+      app.renderAt(0);
+    };
+    window.__ready = true;
+
+    if (uiMode) {
+      const controls = new OrbitControls(app.camera, app.canvas);
+      controls.target.copy(app.cameraTarget);
+      controls.enableDamping = true;
+      controls.dampingFactor = 0.08;
+      controls.update();
+
+      const presetsEl = document.getElementById('presets');
+      const fovRange = document.getElementById('fovRange');
+      const fovVal = document.getElementById('fovVal');
+      const paletteSel = document.getElementById('paletteSel');
+      const playBtn = document.getElementById('playBtn');
+      const resetBtn = document.getElementById('resetBtn');
+      const saveBtn = document.getElementById('saveBtn');
+      const camJsonEl = document.getElementById('camJson');
+      const saveStatusEl = document.getElementById('saveStatus');
+
+      let activePreset = params.get('preset') || 'front_line';
+      let playing = true;
+      let simTime = 0;
+      let lastTs = performance.now();
+
+      const round3 = (n) => Number(n.toFixed(3));
+      const getCamConfig = () => ({
+        preset: activePreset,
+        pos: [round3(app.camera.position.x), round3(app.camera.position.y), round3(app.camera.position.z)],
+        target: [round3(controls.target.x), round3(controls.target.y), round3(controls.target.z)],
+        fov: Math.round(app.camera.fov),
+        palette: paletteSel.value,
+      });
+
+      const refreshReadout = () => {
+        camJsonEl.textContent = JSON.stringify(getCamConfig(), null, 2);
+      };
+
+      const applyPreset = (key) => {
+        const p = CAMERA_PRESETS[key];
+        if (!p) return;
+        activePreset = key;
+        app.setCamera(p.pos, p.target, p.fov);
+        controls.target.set(...p.target);
+        controls.update();
+        fovRange.value = p.fov;
+        fovVal.textContent = `${p.fov}°`;
+        for (const btn of presetsEl.querySelectorAll('button')) {
+          btn.classList.toggle('active', btn.dataset.key === key);
+        }
+        refreshReadout();
+      };
+
+      for (const [key, p] of Object.entries(CAMERA_PRESETS)) {
+        const btn = document.createElement('button');
+        btn.textContent = p.label;
+        btn.dataset.key = key;
+        btn.onclick = () => applyPreset(key);
+        presetsEl.appendChild(btn);
+      }
+
+      controls.addEventListener('change', () => {
+        app.cameraTarget.copy(controls.target);
+        refreshReadout();
+      });
+
+      fovRange.oninput = () => {
+        const f = Number(fovRange.value);
+        app.camera.fov = f;
+        app.camera.updateProjectionMatrix();
+        fovVal.textContent = `${f}°`;
+        refreshReadout();
+      };
+
+      paletteSel.onchange = () => {
+        app.setPalette(paletteSel.value);
+        refreshReadout();
+      };
+
+      playBtn.onclick = () => {
+        playing = !playing;
+        playBtn.textContent = playing ? 'Tạm dừng' : 'Chạy tiếp';
+      };
+
+      resetBtn.onclick = () => applyPreset(activePreset);
+
+      saveBtn.onclick = async () => {
+        saveStatusEl.textContent = 'Đang lưu...';
+        try {
+          const res = await fetch('/save-camera', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(getCamConfig()),
+          });
+          if (!res.ok) throw new Error(await res.text());
+          saveStatusEl.textContent = 'Đã lưu tools/paintline3d/camera.json!';
+        } catch (err) {
+          saveStatusEl.textContent = 'Lỗi lưu: ' + err.message;
+        }
+      };
+
+      applyPreset(activePreset);
+
+      const tick = (now) => {
+        const dt = (now - lastTs) / 1000;
+        lastTs = now;
+        if (playing) simTime = (simTime + dt) % app.duration;
+        controls.update();
+        app.renderAt(simTime);
+        requestAnimationFrame(tick);
+      };
+      requestAnimationFrame(tick);
+    }
+  </script>
+</body>
+</html>

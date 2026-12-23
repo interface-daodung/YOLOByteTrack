@@ -139,6 +139,26 @@ public static class DashboardPage
   .source-msg.ok{color:#a7f3d0}
   .source-msg.err{color:#fecaca}
 
+  .model-select{
+    width:100%;font:inherit;font-size:13px;color:var(--text);background:var(--panel-2);
+    border:1px solid var(--line);border-radius:10px;padding:9px 11px;outline:none;cursor:pointer;
+  }
+  .model-select:focus{border-color:rgba(34,211,238,.65);box-shadow:0 0 0 3px rgba(34,211,238,.12)}
+  .model-select:disabled{opacity:.55;cursor:progress}
+  .model-desc{
+    font-size:12.5px;line-height:1.5;color:#c7d6e6;background:var(--panel-2);
+    border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-top:6px;
+  }
+  .model-meta{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px}
+  .tag{
+    font-size:11px;padding:3px 8px;border-radius:999px;border:1px solid var(--line);
+    color:var(--muted);background:#0c1219;
+  }
+  .model-path{
+    display:block;margin-top:7px;font-family:Consolas,ui-monospace,monospace;
+    font-size:11px;color:var(--muted);word-break:break-all;
+  }
+
   .config-card .card-head{padding-bottom:2px}
   button.ghost{
     background:var(--panel-2);border:1px solid var(--line);color:var(--text);
@@ -286,6 +306,18 @@ public static class DashboardPage
       <div class="card metric"><p class="label">Lượt detect</p><div class="metric-value" id="detections">0</div></div>
     </div>
 
+    <section class="card model-card">
+      <div class="card-head"><h2>Model nhận diện</h2><span class="hint" id="model-active">–</span></div>
+      <div class="cfg">
+        <div class="cfg-row">
+          <div class="cfg-top"><label for="model-select">Chọn model ONNX</label></div>
+          <select id="model-select" class="model-select" disabled></select>
+        </div>
+        <div class="model-desc" id="model-desc">Đang tải danh sách model…</div>
+        <p class="hint source-msg cfg-msg" id="model-msg">Đổi model có hiệu lực ngay, không cần khởi động lại app.</p>
+      </div>
+    </section>
+
     <section class="card source-card">
       <div class="card-head"><h2>Đổi link RTSP</h2><span class="hint" id="source-type">–</span></div>
       <form class="source-form" id="source-form" autocomplete="off">
@@ -316,7 +348,7 @@ public static class DashboardPage
 </main>
 
 <footer>
-  <span>API: <code>/api/stats</code> · <code>/stream.mjpg</code> · <a href="/view" target="_blank" rel="noopener">xem stream thô</a> · <code>POST /api/reset</code> · <code>POST /api/source</code> · <code>/api/config</code></span>
+  <span>API: <code>/api/stats</code> · <code>/stream.mjpg</code> · <a href="/view" target="_blank" rel="noopener">xem stream thô</a> · <code>POST /api/reset</code> · <code>POST /api/source</code> · <code>/api/models</code> · <code>/api/config</code></span>
   <span id="updated">–</span>
 </footer>
 
@@ -479,6 +511,15 @@ public static class DashboardPage
     $('source').textContent = s.source || 'Camera';
     $('meta-source').textContent = s.source || '–';
     syncSourceInput(s);
+
+    // Đồng bộ model đang chạy nếu nó được đổi từ client khác.
+    if (!modelBusy && s.modelId && s.modelId !== '-') {
+      if (modelSelect.value !== s.modelId && findModel(s.modelId)) {
+        modelSelect.value = s.modelId;
+        renderModelInfo();
+      }
+      modelActive.textContent = s.modelName || s.modelId;
+    }
     $('meta-fps').textContent = (s.fps || 0).toFixed(1);
     $('meta-frames').textContent = fmt(s.frames);
     $('meta-uptime').textContent = hms(s.uptimeSeconds);
@@ -566,6 +607,114 @@ public static class DashboardPage
     } finally {
       sourceBusy = false;
       btn.disabled = false;
+    }
+  });
+
+  // --- Chọn model ONNX đang chạy: đổi ngay không cần khởi động lại app ---
+  const modelSelect = $('model-select');
+  const modelDesc = $('model-desc');
+  const modelMsg = $('model-msg');
+  const modelActive = $('model-active');
+  let models = [];
+  let modelBusy = false;
+  let modelLoaded = false;
+
+  function setModelMsg(text, kind) {
+    modelMsg.textContent = text;
+    modelMsg.className = 'hint source-msg cfg-msg' + (kind ? ' ' + kind : '');
+  }
+
+  function findModel(id) {
+    return models.find(function (m) { return m.id === id; }) || null;
+  }
+
+  function renderModelInfo() {
+    const m = findModel(modelSelect.value);
+    if (!m) {
+      modelDesc.textContent = 'Chưa có model nào.';
+      return;
+    }
+
+    const desc = document.createElement('span');
+    desc.textContent = m.description || 'Không có mô tả.';
+
+    const meta = document.createElement('div');
+    meta.className = 'model-meta';
+    const cls = document.createElement('span');
+    cls.className = 'tag';
+    cls.textContent = (m.classCount || 0) + ' lớp';
+    meta.append(cls);
+
+    const path = document.createElement('span');
+    path.className = 'model-path';
+    path.textContent = m.path;
+
+    modelDesc.replaceChildren(desc, meta, path);
+  }
+
+  async function loadModels() {
+    try {
+      const res = await fetch('/api/models', { cache: 'no-store' });
+      if (!res.ok) {
+        return;
+      }
+      const data = await res.json();
+      const list = data.models || [];
+      const changed = list.length !== models.length ||
+        list.some(function (m, i) { return !models[i] || models[i].id !== m.id; });
+      models = list;
+      if (changed) {
+        modelSelect.replaceChildren(...models.map(function (m) {
+          const opt = document.createElement('option');
+          opt.value = m.id;
+          opt.textContent = m.name;
+          return opt;
+        }));
+      }
+      if (!modelBusy && data.current && findModel(data.current)) {
+        modelSelect.value = data.current;
+      }
+      modelActive.textContent = (findModel(data.current) || {}).name || data.current || '–';
+      modelSelect.disabled = modelBusy || !models.length;
+      renderModelInfo();
+      modelLoaded = true;
+    } catch (err) {
+      // Giữ nguyên UI hiện tại, thử lại ở lần đồng bộ sau.
+    }
+  }
+
+  modelSelect.addEventListener('change', async function () {
+    if (modelBusy) {
+      return;
+    }
+
+    const id = modelSelect.value;
+    const m = findModel(id);
+    modelBusy = true;
+    modelSelect.disabled = true;
+    setModelMsg('Đang nạp model ' + (m ? m.name : id) + '…', '');
+    try {
+      const res = await fetch('/api/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: id })
+      });
+      let data = {};
+      try { data = await res.json(); } catch (err) { data = {}; }
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+
+      modelActive.textContent = data.model || id;
+      setModelMsg('Đã đổi sang model ' + (data.model || id) + '.', 'ok');
+      await refresh();
+    } catch (err) {
+      setModelMsg(err && err.message ? err.message : 'Không thể đổi model.', 'err');
+      await loadModels(); // đưa select về model đang chạy
+    } finally {
+      modelBusy = false;
+      modelSelect.disabled = !models.length;
+      renderModelInfo();
     }
   });
 
@@ -717,12 +866,16 @@ public static class DashboardPage
   });
 
   loadConfig();
+  loadModels();
   refresh();
   setInterval(refresh, 700);
 
   setInterval(function () {
     if (!cfgLoaded) {
       loadConfig();
+    }
+    if (!modelLoaded) {
+      loadModels();
     }
   }, 3000);
 

@@ -16,7 +16,7 @@ from pathlib import Path
 from PIL import Image
 
 
-def convert_split(src: Path, dst: Path, ann_path: Path, split: str, class_name: str) -> None:
+def convert_split(src: Path, dst: Path, ann_path: Path, split: str, class_names: list[str]) -> None:
     img_src = src / "images" / split
     lbl_src = src / "labels" / split
     img_dst = dst / ("train2017" if split == "train" else "val2017")
@@ -57,6 +57,9 @@ def convert_split(src: Path, dst: Path, ann_path: Path, split: str, class_name: 
             parts = line.split()
             if len(parts) < 5:
                 continue
+            class_id = int(parts[0])
+            if not 0 <= class_id < len(class_names):
+                continue
             cx, cy, bw, bh = (float(v) for v in parts[1:5])
             x = (cx - bw / 2.0) * width
             y = (cy - bh / 2.0) * height
@@ -72,7 +75,7 @@ def convert_split(src: Path, dst: Path, ann_path: Path, split: str, class_name: 
                 {
                     "id": ann_id,
                     "image_id": img_id,
-                    "category_id": 1,
+                    "category_id": class_id + 1,
                     "bbox": [x, y, w, h],
                     "area": w * h,
                     "iscrowd": 0,
@@ -81,11 +84,14 @@ def convert_split(src: Path, dst: Path, ann_path: Path, split: str, class_name: 
             ann_id += 1
 
     coco = {
-        "info": {"description": f"conveyor {split} split for YOLOX"},
+        "info": {"description": f"{split} split for YOLOX"},
         "licenses": [],
         "images": images,
         "annotations": annotations,
-        "categories": [{"id": 1, "name": class_name, "supercategory": class_name}],
+        "categories": [
+            {"id": i + 1, "name": name, "supercategory": name}
+            for i, name in enumerate(class_names)
+        ],
     }
     ann_path.write_text(json.dumps(coco), encoding="utf-8")
     print(
@@ -97,15 +103,21 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--source", default="data/dataset")
     parser.add_argument("--output", default="data/yolox_dataset")
-    parser.add_argument("--class-name", default="product")
+    parser.add_argument("--class-name", default=None, help="single class name (legacy)")
+    parser.add_argument("--class-names", default=None, help="comma-separated names in class-id order")
     args = parser.parse_args()
+
+    if args.class_names:
+        class_names = [n.strip() for n in args.class_names.split(",") if n.strip()]
+    else:
+        class_names = [args.class_name or "product"]
 
     repo_root = Path(__file__).resolve().parent.parent
     src = (repo_root / args.source).resolve() if not Path(args.source).is_absolute() else Path(args.source)
     dst = (repo_root / args.output).resolve() if not Path(args.output).is_absolute() else Path(args.output)
 
     for split in ("train", "val"):
-        convert_split(src, dst, dst / "annotations" / f"instances_{split}2017.json", split, args.class_name)
+        convert_split(src, dst, dst / "annotations" / f"instances_{split}2017.json", split, class_names)
 
 
 if __name__ == "__main__":

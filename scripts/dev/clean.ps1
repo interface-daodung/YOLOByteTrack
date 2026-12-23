@@ -7,7 +7,7 @@ $targets = @(
     (Join-Path $Root 'src\YOLOByteTrack.App\bin'),
     (Join-Path $Root 'src\YOLOByteTrack.App\obj'),
     (Join-Path $Root '.run'),
-    (Join-Path $Root 'tools\conveyor3d\out\frames')
+    (Join-Path $Root 'tools\paintline3d\out\frames')
 )
 
 foreach ($target in $targets) {

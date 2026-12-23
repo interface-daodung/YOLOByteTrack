@@ -88,7 +88,9 @@ if (!sourceOpened)
 using var videoSource = new SwitchableVideoSource(initialSource, settings.VideoSource);
 Console.WriteLine($"[INFO] Đã kết nối nguồn: {videoSource.SourceName}");
 
-using var detector = new YoloOnnxDetector(settings.Model);
+var catalog = ModelCatalog.Normalize(settings.Model.Catalog);
+using var detector = OpenInitialDetector(settings, catalog, out var initialModel);
+Console.WriteLine($"[INFO] Model: {initialModel.Name} ({initialModel.Path})");
 var tracker = new ByteTracker(settings.Tracker);
 var trailStore = new TrackTrailStore(settings.Trail);
 var counter = new LineCounter(settings.Counter);
@@ -96,6 +98,7 @@ var logger = new ProductLogService(settings.Counter.LogCsvPath);
 
 var state = new DashboardState();
 state.AttachRuntime(runtime);
+state.SetModel(initialModel.Id, initialModel.Name);
 state.SetSource(
     videoSource.SourceName,
     settings.VideoSource.Type,
@@ -141,6 +144,36 @@ async Task<VideoSourceSwitchResult> SwitchRtspAsync(string rtspUrl)
     return result;
 }
 
+async Task<DetectorSwitchResult> SwitchModelAsync(string modelId)
+{
+    var entry = catalog.FirstOrDefault(m => string.Equals(m.Id, modelId, StringComparison.OrdinalIgnoreCase));
+    if (entry is null)
+    {
+        return new DetectorSwitchResult(false, $"Không có model '{modelId}' trong danh mục.");
+    }
+
+    var result = await detector.SwitchAsync(entry);
+    if (!result.Ok)
+    {
+        Console.Error.WriteLine($"[WARN] Đổi model thất bại ({entry.Name}): {result.Error}");
+        return result;
+    }
+
+    state.SetModel(entry.Id, entry.Name);
+    try
+    {
+        // Nhớ lựa chọn để lần khởi động sau dùng lại, giống link RTSP đã đổi.
+        RuntimeModelStore.Save(entry.Id);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine($"[WARN] Không lưu được lựa chọn model: {ex.Message}");
+    }
+
+    Console.WriteLine($"[INFO] Đã đổi model: {entry.Name} ({entry.Path})");
+    return result;
+}
+
 var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
 {
@@ -181,7 +214,7 @@ if (settings.Dashboard.Enabled)
 {
     try
     {
-        dashboard = await DashboardServer.StartAsync(settings.Dashboard, state, runtime, counter.Reset, SwitchRtspAsync, cts.Token);
+        dashboard = await DashboardServer.StartAsync(settings.Dashboard, state, runtime, counter.Reset, SwitchRtspAsync, SwitchModelAsync, catalog, cts.Token);
         Console.WriteLine($"[INFO] Dashboard: {dashboard.Url}");
         Console.WriteLine($"[INFO] MJPEG stream: {dashboard.Url.TrimEnd('/')}/stream.mjpg");
     }
@@ -309,6 +342,26 @@ finally
 }
 
 Console.WriteLine($"[INFO] Đã dừng. Tổng sản phẩm đếm được: {counter.TotalCount}");
+
+static SwitchableDetector OpenInitialDetector(
+    AppSettings settings,
+    IReadOnlyList<ModelCatalogEntry> catalog,
+    out ModelCatalogEntry model)
+{
+    model = ModelCatalog.ResolveInitial(catalog, RuntimeModelStore.Load(), settings.Model);
+    try
+    {
+        return new SwitchableDetector(settings.Model, model);
+    }
+    catch (Exception ex) when (model.Id != ModelCatalog.ImplicitId)
+    {
+        // Model đã lưu từ dashboard bị hỏng/thiếu file: quay lại model mặc định.
+        Console.Error.WriteLine($"[WARN] Không nạp được model đã lưu '{model.Name}': {ex.Message} - dùng model mặc định.");
+        RuntimeModelStore.Clear();
+        model = ModelCatalog.ResolveInitial(catalog, null, settings.Model);
+        return new SwitchableDetector(settings.Model, model);
+    }
+}
 
 static byte[]? EncodeJpeg(Mat frame, int maxWidth, int quality)
 {

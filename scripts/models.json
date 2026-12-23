@@ -1,15 +1,9 @@
 {
-  "hfRepo": "",
+  "hfRepo": "Dao-Dung/YOLOByteTrack-models",
   "revision": "main",
   "localDir": "models",
   "files": [
-    "yolox_conveyor.onnx",
-    "conveyor.onnx",
-    "conveyor_640.onnx",
-    "yolox_s.onnx",
-    "best.onnx"
+    "yolox_s.onnx"
   ],
-  "required": [
-    "yolox_conveyor.onnx"
-  ]
+  "required": []
 }

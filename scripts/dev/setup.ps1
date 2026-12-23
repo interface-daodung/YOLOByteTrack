@@ -2,9 +2,9 @@
 #
 #   - checks the toolchain (.NET 8 SDK, Node.js, ffmpeg) and installs missing ones via winget
 #   - creates scripts/.venv and installs huggingface_hub[cli] (the `hf` CLI)
-#   - installs tools/conveyor3d node modules (needed to render the synthetic demo video)
+#   - installs tools/paintline3d node modules (needed to render the 3D paint-line video and dataset)
 #   - downloads MediaMTX into tools/mediamtx
-#   - renders data/sample_conveyor.mp4 from the 3D scene if it is missing
+#   - renders data/paint_conveyor.mp4 from the 3D scene if it is missing
 #   - pulls ONNX models into models/ from Hugging Face using `hf download` (when configured)
 #   - builds the .NET app (restores NuGet packages)
 #
@@ -260,28 +260,28 @@ if ((Test-Path $venvPy) -and (Test-VenvPython)) {
 }
 
 # ---- 3. Node modules for the 3D renderer ------------------------------------
-$conveyorDir = Join-Path $Root 'tools\conveyor3d'
-$nodeModules = Join-Path $conveyorDir 'node_modules'
+$paintlineDir = Join-Path $Root 'tools\paintline3d'
+$nodeModules = Join-Path $paintlineDir 'node_modules'
 if ($hasNode) {
     if ($Force -or -not (Test-Path $nodeModules)) {
         $npm = Get-Command 'npm.cmd' -ErrorAction SilentlyContinue
         if (-not $npm) { $npm = Get-Command 'npm' -ErrorAction SilentlyContinue }
         if ($npm) {
-            Write-Step 'Installing tools/conveyor3d dependencies (npm ci)'
-            Push-Location $conveyorDir
+            Write-Step 'Installing tools/paintline3d dependencies (npm ci)'
+            Push-Location $paintlineDir
             try {
                 Invoke-Checked 'npm ci' { & $npm.Source ci --no-audit --no-fund }
             } finally {
                 Pop-Location
             }
         } else {
-            $warnings.Add('npm not found; tools/conveyor3d dependencies were not installed')
+            $warnings.Add('npm not found; tools/paintline3d dependencies were not installed')
         }
     } else {
         Write-Note "Node modules already present: $nodeModules"
     }
 } else {
-    $warnings.Add('Node.js missing; tools/conveyor3d dependencies were not installed')
+    $warnings.Add('Node.js missing; tools/paintline3d dependencies were not installed')
 }
 
 # ---- 4. MediaMTX ------------------------------------------------------------
@@ -295,14 +295,14 @@ if ($Force -or -not (Test-Path (Join-Path $Root 'tools\mediamtx\mediamtx.exe')))
     Write-Note 'MediaMTX already present: tools\mediamtx\mediamtx.exe'
 }
 
-# ---- 5. Synthetic demo video ------------------------------------------------
-$videoPath = Join-Path $Root 'data\sample_conveyor.mp4'
+# ---- 5. Synthetic paint-line video ------------------------------------------
+$videoPath = Join-Path $Root 'data\paint_conveyor.mp4'
 if ($SkipVideo) {
     Write-Note 'Skipping demo video render (-SkipVideo)'
 } elseif ($Force -or -not (Test-Path $videoPath)) {
     if ($hasNode -and (Test-Path $nodeModules) -and $hasFfmpeg) {
-        Write-Step 'Rendering data/sample_conveyor.mp4 from the 3D scene (about 2 minutes)'
-        Push-Location $conveyorDir
+        Write-Step 'Rendering data/paint_conveyor.mp4 from the 3D scene'
+        Push-Location $paintlineDir
         try {
             $oldEap = $ErrorActionPreference
             $ErrorActionPreference = 'Continue'
@@ -316,13 +316,13 @@ if ($SkipVideo) {
             Pop-Location
         }
         if ($code -ne 0 -or -not (Test-Path $videoPath)) {
-            $problems.Add('Demo video render failed (run manually: node tools/conveyor3d/render.mjs)')
+            $problems.Add('Paint-line video render failed (run manually: node tools/paintline3d/render.mjs)')
         }
     } else {
-        $warnings.Add('Demo video missing and renderer is not ready (need Node.js, node modules and ffmpeg)')
+        $warnings.Add('Paint-line video missing and renderer is not ready (need Node.js, node modules and ffmpeg)')
     }
 } else {
-    Write-Note "Demo video already present: $videoPath"
+    Write-Note "Paint-line video already present: $videoPath"
 }
 
 # ---- 6. ONNX models via hf CLI ----------------------------------------------
@@ -365,9 +365,9 @@ Write-Item 'node' $(if ($hasNode) { (Get-Command node).Source } else { 'missing'
 Write-Item 'ffmpeg' $(if ($hasFfmpeg) { (Get-Command ffmpeg).Source } else { 'missing' }) $hasFfmpeg
 Write-Item 'scripts/.venv' $(if (Test-Path $venvPy) { $venvPy } else { 'missing' }) (Test-Path $venvPy)
 Write-Item 'hf CLI' $(if (Test-Path $hfExe) { $hfExe } else { 'missing (run: make setup)' }) (Test-Path $hfExe)
-Write-Item 'conveyor3d deps' $(if (Test-Path $nodeModules) { 'installed' } else { 'missing' }) (Test-Path $nodeModules)
+Write-Item 'paintline3d deps' $(if (Test-Path $nodeModules) { 'installed' } else { 'missing' }) (Test-Path $nodeModules)
 Write-Item 'mediamtx.exe' $(if (Test-Path (Join-Path $Root 'tools\mediamtx\mediamtx.exe')) { 'ready' } else { 'missing' }) (Test-Path (Join-Path $Root 'tools\mediamtx\mediamtx.exe'))
-Write-Item 'sample video' $(if (Test-Path $videoPath) { 'data/sample_conveyor.mp4' } else { 'missing (make render-video)' }) (Test-Path $videoPath)
+Write-Item 'paint-line video' $(if (Test-Path $videoPath) { 'data/paint_conveyor.mp4' } else { 'missing (make paintline-render)' }) (Test-Path $videoPath)
 
 $modelStatus = @()
 try {

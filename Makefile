@@ -7,12 +7,13 @@
 #   make down     stop everything
 
 PS      := powershell -NoProfile -ExecutionPolicy Bypass -File
-DATASET := 600
+MOTO_DATASET := 800
 DASHBOARD_URL ?= http://127.0.0.1:8090/
 
 .DEFAULT_GOAL := help
 .PHONY: help setup models build up down stream serve status logs web ip-alias ip-alias-remove \
-        train-dataset train-model render-video clean
+        paintline-view paintline-render \
+        moto-dataset train-moto label-moto-video eval-moto clean
 
 help:
 	@echo.
@@ -26,7 +27,7 @@ help:
 	@echo.
 	@echo   make setup         Install/download everything needed (venv+hf, MediaMTX, video, models, build)
 	@echo   make models        Pull ONNX models from Hugging Face via hf CLI (scripts/models.json / HF_REPO)
-	@echo     make models ARGS="-Name conveyor.onnx -Force"   pull one file and re-download it
+	@echo     make models ARGS="-Name yolox_s.onnx -Force"   pull one file and re-download it
 	@echo     make models ARGS="-Status"                      show which model files are present
 	@echo   make setup options: ARGS="-SkipModels -SkipVideo -SkipBuild -Training -Force"
 	@echo.
@@ -36,9 +37,12 @@ help:
 	@echo   make ip-alias      Add 192.168.1.100 IP alias (needs admin/UAC)
 	@echo   make ip-alias-remove  Remove the IP alias
 	@echo.
-	@echo   make train-dataset Generate a synthetic YOLO dataset from the 3D scene
-	@echo   make train-model   Fine-tune YOLO11n and export models/conveyor.onnx
-	@echo   make render-video  Re-render data/sample_conveyor.mp4
+	@echo   make paintline-view   Open 3D hanging paint-line studio to place camera
+	@echo   make paintline-render Render data/paint_conveyor.mp4 for RTSP stream
+	@echo   make moto-dataset  Generate the auto-labelled 11-class moto parts dataset from the 3D models
+	@echo   make train-moto    Fine-tune YOLOX-S (11 classes) and export models/yoloSmoto.onnx
+	@echo   make label-moto-video  Auto-label every frame of data/paint_conveyor.mp4 from the 3D scene
+	@echo   make eval-moto     Score models/yoloSmoto.onnx on data/paint_conveyor.mp4
 	@echo   make clean         Remove build output and runtime state
 	@echo.
 
@@ -78,14 +82,23 @@ ip-alias:
 ip-alias-remove:
 	$(PS) scripts/dev/ip-alias.ps1 -Remove
 
-train-dataset:
-	node tools/conveyor3d/render.mjs --dataset $(DATASET)
+paintline-view:
+	node tools/paintline3d/render.mjs --serve 8095
 
-train-model:
-	$(PS) scripts/dev/train-model.ps1
+paintline-render:
+	node tools/paintline3d/render.mjs
 
-render-video:
-	node tools/conveyor3d/render.mjs
+moto-dataset:
+	node tools/paintline3d/render_dataset.mjs --count $(MOTO_DATASET)
+
+train-moto:
+	$(PS) scripts/dev/train-yolox-moto.ps1 $(ARGS)
+
+label-moto-video:
+	node tools/paintline3d/label_video.mjs
+
+eval-moto:
+	scripts/.venv/Scripts/python.exe scripts/eval_moto_video.py --onnx models/yoloSmoto.onnx --video data/paint_conveyor.mp4 --labels data/moto_video_labels.json
 
 clean:
 	$(PS) scripts/dev/clean.ps1

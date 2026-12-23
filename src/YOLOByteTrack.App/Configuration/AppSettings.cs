@@ -28,7 +28,7 @@ public sealed class VideoSourceSettings
 
 public sealed class ModelSettings
 {
-    public string OnnxPath { get; set; } = "../../models/best.onnx";
+    public string OnnxPath { get; set; } = "../../models/yoloSmoto.onnx";
 
     /// <summary>
     /// Định dạng output của model ONNX: "auto", "yolov8" (YOLOv8/YOLO11) hoặc "yolox".
@@ -36,10 +36,20 @@ public sealed class ModelSettings
     /// </summary>
     public string Format { get; set; } = "auto";
     public int InputSize { get; set; } = 640;
-    public float ConfidenceThreshold { get; set; } = 0.45f;
+    public float ConfidenceThreshold { get; set; } = 0.3f;
     public float IouThreshold { get; set; } = 0.45f;
     public bool UseGpu { get; set; } = false;
-    public string[] ClassNames { get; set; } = ["product"];
+
+    /// <summary>
+    /// Thiết bị cho OpenVINO Execution Provider: "CPU", "GPU", "AUTO", ... (rỗng = tắt).
+    /// Máy có Intel iGPU nên "GPU" dùng Intel UHD Graphics thay vì CPU.
+    /// </summary>
+    public string OpenVinoDevice { get; set; } = string.Empty;
+    public string[] ClassNames { get; set; } =
+    [
+        "COVER_HANDLE_FRONT", "OVER_HEAD_LIGHT", "COVER_MASK", "COVER_FRONT_SHIELD", "FENDER_FRONT",
+        "COVER_SIDE_UPR_LH", "COVER_SIDE_UPR_RH", "COVER_BODY_LH", "COVER_BODY_RH", "COVER_CENTER", "COVER_TAIL_LIGHT"
+    ];
 
     /// <summary>
     /// Loại bỏ detection có tỉ lệ cao/rộng nhỏ hơn ngưỡng này (0 = tắt).
@@ -61,6 +71,48 @@ public sealed class ModelSettings
     /// (tránh xoá mất lon thật khi hai lon cùng cỡ chồng nhau một phần).
     /// </summary>
     public float ContainmentMinGrowth { get; set; } = 1.5f;
+
+    /// <summary>Danh sách model ONNX có thể chọn từ dashboard (kèm mô tả để phân biệt).</summary>
+    public List<ModelCatalogEntry> Catalog { get; set; } = [];
+
+    public ModelSettings Clone() => new()
+    {
+        OnnxPath = OnnxPath,
+        Format = Format,
+        InputSize = InputSize,
+        ConfidenceThreshold = ConfidenceThreshold,
+        IouThreshold = IouThreshold,
+        UseGpu = UseGpu,
+        OpenVinoDevice = OpenVinoDevice,
+        ClassNames = ClassNames,
+        MinAspectRatio = MinAspectRatio,
+        MaxAreaRatio = MaxAreaRatio,
+        ContainmentSuppressionRatio = ContainmentSuppressionRatio,
+        ContainmentMinGrowth = ContainmentMinGrowth,
+        Catalog = Catalog,
+    };
+}
+
+/// <summary>
+/// Một model ONNX người dùng có thể chọn trên dashboard, kèm mô tả ngắn
+/// (số lớp, độ chính xác, tốc độ...) để phân biệt các model với nhau.
+/// </summary>
+public sealed class ModelCatalogEntry
+{
+    /// <summary>Mã ổn định dùng trong API (rỗng = lấy theo tên file).</summary>
+    public string Id { get; set; } = string.Empty;
+
+    /// <summary>Tên hiển thị trên dashboard.</summary>
+    public string Name { get; set; } = string.Empty;
+
+    /// <summary>Đường dẫn file ONNX (tương đối theo thư mục chạy, giống Model:OnnxPath).</summary>
+    public string Path { get; set; } = string.Empty;
+
+    /// <summary>Mô tả để phân biệt model: số lớp, mAP, FPS, mục đích dùng.</summary>
+    public string Description { get; set; } = string.Empty;
+
+    /// <summary>Tên các lớp của model (rỗng = dùng Model:ClassNames trong appsettings.json).</summary>
+    public string[] ClassNames { get; set; } = [];
 }
 
 public sealed class TrackerSettings

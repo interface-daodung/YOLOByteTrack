@@ -1,9 +1,10 @@
 # Start the fake Wi-Fi camera:
 #   MediaMTX RTSP server on :554 with auth admin / 123456
-#   ffmpeg loops data/sample_conveyor.mp4 into rtsp://127.0.0.1:554/stream
+#   ffmpeg loops data/paint_conveyor.mp4 (or -VideoPath) into rtsp://127.0.0.1:554/stream
 param(
     [int]$RtspPort = 554,
-    [string]$CameraIp = '192.168.1.100'
+    [string]$CameraIp = '192.168.1.100',
+    [string]$VideoPath
 )
 
 . "$PSScriptRoot\_common.ps1"
@@ -20,32 +21,35 @@ Start-Sleep -Milliseconds 400
 $mediamtxDir = Join-Path $Root 'tools\mediamtx'
 $mediamtxExe = Join-Path $mediamtxDir 'mediamtx.exe'
 $configPath = Join-Path $mediamtxDir 'mediamtx.yml'
-$videoPath = Join-Path $Root 'data\sample_conveyor.mp4'
+if ($VideoPath) {
+    if (-not [System.IO.Path]::IsPathRooted($VideoPath)) {
+        $videoPath = Join-Path $Root $VideoPath
+    } else {
+        $videoPath = $VideoPath
+    }
+} else {
+    $videoPath = Join-Path $Root 'data\paint_conveyor.mp4'
+}
 
 if (-not (Test-Path $videoPath)) {
-    $renderer = Join-Path $Root 'tools\conveyor3d\render.mjs'
-    $conveyorDeps = Join-Path $Root 'tools\conveyor3d\node_modules'
+    $paintRenderer = Join-Path $Root 'tools\paintline3d\render.mjs'
+    $paintDeps = Join-Path $Root 'tools\paintline3d\node_modules'
     $node = Get-Command node -ErrorAction SilentlyContinue
-    if ($node -and (Test-Path $renderer) -and (Test-Path $conveyorDeps)) {
-        Write-Step 'Test video missing; rendering data/sample_conveyor.mp4 from the 3D scene (about 2 minutes)'
-        Push-Location (Join-Path $Root 'tools\conveyor3d')
+    if ($node -and (Test-Path $paintRenderer) -and (Test-Path $paintDeps) -and ($videoPath -like '*paint_conveyor.mp4')) {
+        Write-Step 'Paint-line video missing; rendering data/paint_conveyor.mp4 from the 3D scene'
+        $oldEap = $ErrorActionPreference
+        $ErrorActionPreference = 'Continue'
         try {
-            $oldEap = $ErrorActionPreference
-            $ErrorActionPreference = 'Continue'
-            try {
-                & $node.Source 'render.mjs' 2>&1 | ForEach-Object { Write-Note ("  " + $_.ToString().Trim()) }
-                $code = $LASTEXITCODE
-            } finally {
-                $ErrorActionPreference = $oldEap
-            }
+            & $node.Source $paintRenderer 2>&1 | ForEach-Object { Write-Note ("  " + $_.ToString().Trim()) }
+            $code = $LASTEXITCODE
         } finally {
-            Pop-Location
+            $ErrorActionPreference = $oldEap
         }
-        if ($code -ne 0) { throw "Failed to render test video (exit $code). Run: make setup" }
+        if ($code -ne 0) { throw "Failed to render paint-line video (exit $code)." }
     }
 }
 if (-not (Test-Path $videoPath)) {
-    throw "Missing test video: $videoPath (run: make setup  or  node tools/conveyor3d/render.mjs)"
+    throw "Missing test video: $videoPath (run: node tools/paintline3d/render.mjs)"
 }
 
 if (-not (Test-Path $configPath)) {

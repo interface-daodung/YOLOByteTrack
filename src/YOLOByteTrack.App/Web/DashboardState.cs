@@ -16,6 +16,8 @@ public sealed class DashboardSnapshot
     public string Source { get; init; } = "-";
     public string SourceType { get; init; } = "-";
     public string? RtspUrl { get; init; }
+    public string ModelId { get; init; } = "-";
+    public string ModelName { get; init; } = "-";
     public bool Connected { get; init; }
     /// <summary>Camera còn sống: vừa có khung hình mới và không bị ping thất bại kéo dài.</summary>
     public bool CameraOnline { get; init; }
@@ -56,6 +58,8 @@ public sealed class DashboardState
     private bool? _pingOk;
     private int? _pingMs;
     private string? _pingTarget;
+    private string _modelId = "-";
+    private string _modelName = "-";
     private RuntimeSettings? _runtime;
 
     /// <summary>Gắn cấu hình runtime để /api/stats trả kèm trạng thái các nút điều khiển demo.</summary>
@@ -89,6 +93,16 @@ public sealed class DashboardState
             }
 
             _rtspUrl = string.IsNullOrWhiteSpace(rtspUrl) ? null : rtspUrl;
+        }
+    }
+
+    /// <summary>Cập nhật model ONNX đang chạy (đổi từ dashboard hoặc lúc khởi động).</summary>
+    public void SetModel(string id, string name)
+    {
+        lock (_gate)
+        {
+            _modelId = id;
+            _modelName = name;
         }
     }
 
@@ -210,6 +224,8 @@ public sealed class DashboardState
                 Source = _source,
                 SourceType = _sourceType,
                 RtspUrl = _rtspUrl,
+                ModelId = _modelId,
+                ModelName = _modelName,
                 Connected = connected,
                 CameraOnline = cameraOnline,
                 PingOk = _pingOk,

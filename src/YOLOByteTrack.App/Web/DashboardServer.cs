@@ -9,6 +9,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using OpenCvSharp;
 using YOLOByteTrack.App.Configuration;
+using YOLOByteTrack.App.Detection;
 using YOLOByteTrack.App.VideoSources;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
 
@@ -16,6 +17,9 @@ namespace YOLOByteTrack.App.Web;
 
 /// <summary>Body của POST /api/source để đổi link RTSP.</summary>
 public sealed record SourceChangeRequest(string? RtspUrl);
+
+/// <summary>Body của POST /api/models để đổi model ONNX đang chạy.</summary>
+public sealed record ModelSwitchRequest(string? Id);
 
 /// <summary>
 /// Web server nhẹ (Kestrel) phục vụ dashboard giám sát dây chuyền:
@@ -26,6 +30,8 @@ public sealed record SourceChangeRequest(string? RtspUrl);
 ///   POST /api/reset     -> đặt lại bộ đếm
 ///   GET  /api/source    -> nguồn video hiện tại (loại nguồn + link RTSP)
 ///   POST /api/source    -> đổi link RTSP đang chạy (không cần khởi động lại)
+///   GET  /api/models    -> danh sách model ONNX chọn được (kèm mô tả) + model đang chạy
+///   POST /api/models    -> đổi model ONNX đang chạy (không cần khởi động lại)
 ///   GET  /api/config    -> cấu hình demo đang chạy (conf, IoU, box, tail, box bị lọc, ...)
 ///   POST /api/config    -> chỉnh cấu hình demo lúc đang chạy (chỉ gửi trường cần đổi)
 ///   POST /api/config/reset -> đưa cấu hình demo về mặc định trong appsettings.json
@@ -42,12 +48,16 @@ public sealed class DashboardServer : IAsyncDisposable
     private readonly RuntimeSettings _runtime;
     private readonly Action _resetCounter;
     private readonly Func<string, Task<VideoSourceSwitchResult>> _switchRtsp;
+    private readonly Func<string, Task<DetectorSwitchResult>> _switchModel;
+    private readonly IReadOnlyList<ModelCatalogEntry> _catalog;
     private readonly ILogger<DashboardServer> _logger;
 
     public string Url { get; }
 
     private DashboardServer(WebApplication app, DashboardState state, RuntimeSettings runtime, Action resetCounter,
         Func<string, Task<VideoSourceSwitchResult>> switchRtsp,
+        Func<string, Task<DetectorSwitchResult>> switchModel,
+        IReadOnlyList<ModelCatalogEntry> catalog,
         ILogger<DashboardServer> logger, string url)
     {
         _app = app;
@@ -55,6 +65,8 @@ public sealed class DashboardServer : IAsyncDisposable
         _runtime = runtime;
         _resetCounter = resetCounter;
         _switchRtsp = switchRtsp;
+        _switchModel = switchModel;
+        _catalog = catalog;
         _logger = logger;
         Url = url;
     }
@@ -65,6 +77,8 @@ public sealed class DashboardServer : IAsyncDisposable
         RuntimeSettings runtime,
         Action resetCounter,
         Func<string, Task<VideoSourceSwitchResult>> switchRtsp,
+        Func<string, Task<DetectorSwitchResult>> switchModel,
+        IReadOnlyList<ModelCatalogEntry> catalog,
         CancellationToken ct)
     {
         string url = NormalizeUrl(settings.Url);
@@ -93,7 +107,7 @@ public sealed class DashboardServer : IAsyncDisposable
 
         var app = builder.Build();
         var logger = app.Services.GetRequiredService<ILogger<DashboardServer>>();
-        var server = new DashboardServer(app, state, runtime, resetCounter, switchRtsp, logger, url);
+        var server = new DashboardServer(app, state, runtime, resetCounter, switchRtsp, switchModel, catalog, logger, url);
 
         // Gắn header nhận dạng để client/script phân biệt dashboard này với server
         // khác đang chiếm cùng cổng (ví dụ llama.cpp server cũng mặc định :8080).
@@ -204,6 +218,58 @@ public sealed class DashboardServer : IAsyncDisposable
             }
 
             return Results.Json(new { ok = true, source = result.SourceName, rtspUrl = url });
+        });
+
+        app.MapGet("/api/models", () =>
+        {
+            var current = state.Snapshot().ModelId;
+            return Results.Json(new
+            {
+                ok = true,
+                current,
+                models = catalog.Select(m => new
+                {
+                    id = m.Id,
+                    name = m.Name,
+                    description = m.Description,
+                    path = m.Path,
+                    classCount = m.ClassNames.Length,
+                }),
+            });
+        });
+
+        app.MapPost("/api/models", async (HttpContext context) =>
+        {
+            ModelSwitchRequest? request;
+            try
+            {
+                request = await context.Request.ReadFromJsonAsync<ModelSwitchRequest>(context.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { ok = false, error = "Dữ liệu gửi lên không phải JSON hợp lệ." });
+            }
+            catch (InvalidOperationException)
+            {
+                return Results.BadRequest(new { ok = false, error = "Thiếu nội dung yêu cầu." });
+            }
+
+            var id = request?.Id?.Trim();
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return Results.BadRequest(new { ok = false, error = "Thiếu id model cần chọn." });
+            }
+
+            logger.LogInformation("Yêu cầu đổi model từ dashboard: {ModelId}", id);
+            var result = await switchModel(id);
+            if (!result.Ok)
+            {
+                return Results.Json(
+                    new { ok = false, error = result.Error ?? "Không thể đổi model." },
+                    statusCode: 400);
+            }
+
+            return Results.Json(new { ok = true, id = result.ModelId, model = result.ModelName });
         });
 
         app.MapGet("/snapshot.jpg", () =>

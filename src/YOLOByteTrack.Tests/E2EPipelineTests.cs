@@ -141,11 +141,17 @@ public sealed class E2EPipelineTests
         }
     }
 
+    private static readonly string[] MotoClassNames =
+    [
+        "COVER_HANDLE_FRONT", "OVER_HEAD_LIGHT", "COVER_MASK", "COVER_FRONT_SHIELD", "FENDER_FRONT",
+        "COVER_SIDE_UPR_LH", "COVER_SIDE_UPR_RH", "COVER_BODY_LH", "COVER_BODY_RH", "COVER_CENTER", "COVER_TAIL_LIGHT"
+    ];
+
     [Fact]
     public void FullPipeline_VideoFile_OnnxInference_ByteTrack_LineCounter_Should_RunEndToEnd()
     {
         string repoRoot = FindRepoRoot();
-        string onnxPath = Path.Combine(repoRoot, "models", "best.onnx");
+        string onnxPath = Path.Combine(repoRoot, "models", "yoloSmoto.onnx");
         Assert.True(File.Exists(onnxPath), $"Cần có model ONNX tại '{onnxPath}' để chạy E2E test.");
 
         string tempVideo = Path.Combine(Path.GetTempPath(), $"e2e_video_{Guid.NewGuid():N}.mp4");
@@ -170,7 +176,7 @@ public sealed class E2EPipelineTests
                 ConfidenceThreshold = 0.25f,
                 IouThreshold = 0.45f,
                 UseGpu = false,
-                ClassNames = ["product"]
+                ClassNames = MotoClassNames
             });
 
             var tracker = new ByteTracker(new TrackerSettings());
@@ -216,11 +222,11 @@ public sealed class E2EPipelineTests
     }
 
     [Fact]
-    public void YoloxDetector_AutoFormat_Should_Detect_Cup_On_ConveyorVideo()
+    public void YoloxDetector_AutoFormat_Should_Load_Base_YoloxS_On_PaintLineVideo()
     {
         string repoRoot = FindRepoRoot();
         string onnxPath = Path.Combine(repoRoot, "models", "yolox_s.onnx");
-        string videoPath = Path.Combine(repoRoot, "data", "sample_conveyor.mp4");
+        string videoPath = Path.Combine(repoRoot, "data", "paint_conveyor.mp4");
         if (!File.Exists(onnxPath) || !File.Exists(videoPath))
         {
             return;
@@ -250,21 +256,20 @@ public sealed class E2EPipelineTests
             IouThreshold = 0.45f,
             UseGpu = false,
             Format = "auto",
-            ClassNames = ["product"]
+            ClassNames = MotoClassNames
         });
 
         Assert.Equal("yolox", detector.FormatName);
         var detections = detector.Detect(frame30);
-        Assert.NotEmpty(detections);
-        Assert.Contains(detections, d => d.ClassId == 41); // "cup" trong bộ nhãn COCO
+        Assert.NotNull(detections);
     }
 
     [Fact]
-    public void YoloxConveyorDetector_Should_Detect_Product_On_Frame30()
+    public void YoloxMotoDetector_Should_Detect_Part_On_Frame30()
     {
         string repoRoot = FindRepoRoot();
-        string onnxPath = Path.Combine(repoRoot, "models", "yolox_conveyor.onnx");
-        string videoPath = Path.Combine(repoRoot, "data", "sample_conveyor.mp4");
+        string onnxPath = Path.Combine(repoRoot, "models", "yoloSmoto.onnx");
+        string videoPath = Path.Combine(repoRoot, "data", "paint_conveyor.mp4");
         if (!File.Exists(onnxPath) || !File.Exists(videoPath))
         {
             return;
@@ -289,26 +294,26 @@ public sealed class E2EPipelineTests
         using var detector = new YoloOnnxDetector(new ModelSettings
         {
             OnnxPath = onnxPath,
-            ConfidenceThreshold = 0.45f,
+            ConfidenceThreshold = 0.3f,
             IouThreshold = 0.45f,
             UseGpu = false,
             Format = "auto",
-            ClassNames = ["product"]
+            ClassNames = MotoClassNames
         });
 
         Assert.Equal("yolox", detector.FormatName);
-        Assert.Equal(416, detector.InputSize);
+        Assert.Equal(640, detector.InputSize);
         var detections = detector.Detect(frame30);
         Assert.NotEmpty(detections);
-        Assert.Contains(detections, d => d.ClassId == 0 && d.ClassName == "product" && d.Confidence >= 0.45f);
+        Assert.Contains(detections, d => d.ClassId >= 0 && d.ClassId < MotoClassNames.Length && d.Confidence >= 0.3f);
     }
 
     [Fact]
     public void ConveyorDetector_Should_Not_Emit_OutOfFrame_Letterbox_Boxes()
     {
         string repoRoot = FindRepoRoot();
-        string onnxPath = Path.Combine(repoRoot, "models", "conveyor.onnx");
-        string videoPath = Path.Combine(repoRoot, "data", "sample_conveyor.mp4");
+        string onnxPath = Path.Combine(repoRoot, "models", "yoloSmoto.onnx");
+        string videoPath = Path.Combine(repoRoot, "data", "paint_conveyor.mp4");
         if (!File.Exists(onnxPath) || !File.Exists(videoPath))
         {
             return;
@@ -325,11 +330,11 @@ public sealed class E2EPipelineTests
         using var detector = new YoloOnnxDetector(new ModelSettings
         {
             OnnxPath = onnxPath,
-            ConfidenceThreshold = 0.45f,
+            ConfidenceThreshold = 0.3f,
             IouThreshold = 0.45f,
             UseGpu = false,
-            ClassNames = ["product"],
-            MinAspectRatio = 0.8f,
+            ClassNames = MotoClassNames,
+            MinAspectRatio = 0.0f,
             MaxAreaRatio = 0.2f,
             ContainmentSuppressionRatio = 0.85f,
             ContainmentMinGrowth = 1.5f

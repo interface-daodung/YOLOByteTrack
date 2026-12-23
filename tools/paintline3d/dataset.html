@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>PaintLine 3D - Synthetic Moto Parts Dataset</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #0d1117; overflow: hidden; }
+    canvas { display: block; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/node_modules/three/build/three.module.js",
+        "three/addons/": "/node_modules/three/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <canvas id="c"></canvas>
+  <script type="module">
+    import { init, CAMERA_PRESETS, PART_FILES } from './scene.js';
+
+    const params = new URLSearchParams(location.search);
+    const width = Number(params.get('w') || 960);
+    const height = Number(params.get('h') || 540);
+    const canvas = document.getElementById('c');
+    canvas.width = width;
+    canvas.height = height;
+
+    const app = await init(canvas, { preset: 'side_wide', palette: 'cream' });
+
+    // Apply one fully specified synthetic shot, render it, and return both the
+    // image (JPEG base64) and the tight 2D boxes projected from the 3D parts.
+    let lastPaletteKey = 'cream';
+    window.__DATASET = {
+      parts: PART_FILES,
+      presets: CAMERA_PRESETS,
+      fps: app.fps,
+      duration: app.duration,
+      applyShot(cfg) {
+        if (cfg.palette != null) {
+          const key = JSON.stringify(cfg.palette);
+          if (key !== lastPaletteKey) {
+            app.rebuildRacks(cfg.palette);
+            lastPaletteKey = key;
+          }
+        }
+        app.setPartsVisible(cfg.showParts !== false);
+        app.setCamera(cfg.camera.pos, cfg.camera.target, cfg.camera.fov);
+        app.setLook(cfg.look || {});
+        app.renderAt(cfg.t);
+        const boxes = app.getPartBoxes(cfg.labelFilter || {});
+        const img = canvas.toDataURL('image/jpeg', cfg.jpegQuality || 0.92).split(',')[1];
+        return { boxes, img };
+      },
+      // Label-only pass used to annotate the deterministic paint_conveyor.mp4.
+      labelFrame(cfg) {
+        app.setPartsVisible(cfg.showParts !== false);
+        app.setCamera(cfg.camera.pos, cfg.camera.target, cfg.camera.fov);
+        app.setLook(cfg.look || {});
+        app.renderAt(cfg.t);
+        return app.getPartBoxes(cfg.labelFilter || {});
+      },
+    };
+    window.__ready = true;
+  </script>
+</body>
+</html>

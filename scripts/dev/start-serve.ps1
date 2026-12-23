@@ -1,4 +1,4 @@
-# Build (optional) and start the counting app + web dashboard against the fake RTSP camera.
+﻿# Build (optional) and start the counting app + web dashboard against the fake RTSP camera.
 param(
     [switch]$NoBuild,
     [string]$RtspUrl,
@@ -44,34 +44,29 @@ if (-not $RtspUrl) {
 }
 
 if (-not $Model) {
-    $yoloxConveyor = Join-Path $Root 'models\yolox_conveyor.onnx'
+    $yoloSmoto = Join-Path $Root 'models\yoloSmoto.onnx'
+    $yoloSmotoS416 = Join-Path $Root 'models\yoloSmotoS416.onnx'
+    $yoloSmotoNano = Join-Path $Root 'models\yoloSmotoNano.onnx'
     $yolox = Join-Path $Root 'models\yolox_s.onnx'
-    $conveyor = Join-Path $Root 'models\conveyor.onnx'
-    $fallback = Join-Path $Root 'models\best.onnx'
-    if (Test-Path $yoloxConveyor) { $Model = $yoloxConveyor }
-    elseif (Test-Path $yolox) { $Model = $yolox }
-    elseif (Test-Path $conveyor) { $Model = $conveyor }
-    else { $Model = $fallback }
+    # Prefer the 11-class models trained on the paint-line scene when present.
+    if (Test-Path $yoloSmoto) { $Model = $yoloSmoto }
+    elseif (Test-Path $yoloSmotoS416) { $Model = $yoloSmotoS416 }
+    elseif (Test-Path $yoloSmotoNano) { $Model = $yoloSmotoNano }
+    else { $Model = $yolox }
 }
 
 if (-not (Test-Path $Model)) {
     # Pull the missing model on demand from Hugging Face (hf CLI), if configured.
     $modelName = Split-Path $Model -Leaf
-    $siblings = @('yolox_conveyor.onnx', 'conveyor.onnx', 'conveyor_640.onnx', 'yolox_s.onnx', 'best.onnx')
-    $wanted = @($modelName)
-    if ($siblings -contains $modelName) {
-        # start-serve picks the highest-priority available model, so fetch the preferred one(s).
-        $wanted = @('yolox_conveyor.onnx')
-    }
     Write-Warn "ONNX model not found ($modelName). Trying to pull it from Hugging Face via hf CLI..."
     try {
-        & "$PSScriptRoot\get-models.ps1" -Name $wanted
+        & "$PSScriptRoot\get-models.ps1" -Name $modelName
     } catch {
         Write-Warn $_.Exception.Message
     }
     if (-not (Test-Path $Model)) {
         $pick = Get-ChildItem (Join-Path $Root 'models') -Filter '*.onnx' -ErrorAction SilentlyContinue |
-            Sort-Object @{ Expression = { if ($_.Name -eq 'yolox_conveyor.onnx') { 0 } elseif ($_.Name -eq 'conveyor.onnx') { 1 } else { 2 } } }
+            Sort-Object @{ Expression = { if ($_.Name -like 'yoloSmoto*') { 0 } else { 1 } } }
         if ($pick) { $Model = $pick[0].FullName }
     }
     if (-not (Test-Path $Model)) {
@@ -79,9 +74,23 @@ if (-not (Test-Path $Model)) {
     }
 }
 
-# Riêng YOLOX-S COCO pretrained nhận lon yếu nên cần ngưỡng thấp hơn.
-if (-not $PSBoundParameters.ContainsKey('Confidence') -and (Split-Path $Model -Leaf) -ieq 'yolox_s.onnx') {
-    $Confidence = 0.3
+$modelLeaf = Split-Path $Model -Leaf
+
+if (-not $PSBoundParameters.ContainsKey('Confidence')) {
+    if ($modelLeaf -ieq 'yolox_s.onnx') { $Confidence = 0.3 }
+    # 0.3 đo được recall/precision tốt nhất trên data/paint_conveyor.mp4.
+    elseif ($modelLeaf -like 'yoloSmoto*') { $Confidence = 0.3 }
+}
+
+# 11-class moto parts models: ensure class names match the paint-line model.
+if ($modelLeaf -like 'yoloSmoto*') {
+    $motoClassNames = @(
+        'COVER_HANDLE_FRONT', 'OVER_HEAD_LIGHT', 'COVER_MASK', 'COVER_FRONT_SHIELD', 'FENDER_FRONT',
+        'COVER_SIDE_UPR_LH', 'COVER_SIDE_UPR_RH', 'COVER_BODY_LH', 'COVER_BODY_RH', 'COVER_CENTER', 'COVER_TAIL_LIGHT'
+    )
+    for ($i = 0; $i -lt $motoClassNames.Count; $i++) {
+        Set-Item -Path "env:Model__ClassNames__$i" -Value $motoClassNames[$i]
+    }
 }
 
 $uri = [Uri]$DashboardUrl

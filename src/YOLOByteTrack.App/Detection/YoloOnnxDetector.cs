@@ -40,12 +40,38 @@ public sealed class YoloOnnxDetector : IDisposable
         }
 
         var sessionOptions = new SessionOptions();
-        if (settings.UseGpu)
+        bool openVino = !string.IsNullOrWhiteSpace(settings.OpenVinoDevice);
+        if (openVino)
+        {
+            // OpenVINO EP chạy trên CPU hoặc Intel iGPU; op nào OpenVINO không hỗ trợ
+            // sẽ tự động rơi về CPU EP (mặc định vẫn được bật).
+            try
+            {
+                sessionOptions.AppendExecutionProvider_OpenVINO(settings.OpenVinoDevice.Trim());
+                Console.WriteLine($"[INFO] ONNX Runtime: OpenVINO EP ({settings.OpenVinoDevice.Trim()})");
+            }
+            catch (Exception ex)
+            {
+                openVino = false;
+                Console.Error.WriteLine($"[WARN] Không bật được OpenVINO EP ({settings.OpenVinoDevice}): {ex.Message} - dùng CPU.");
+            }
+        }
+        else if (settings.UseGpu)
         {
             sessionOptions.AppendExecutionProvider_CUDA(0);
         }
 
-        _session = new InferenceSession(modelPath, sessionOptions);
+        try
+        {
+            _session = new InferenceSession(modelPath, sessionOptions);
+        }
+        catch (Exception) when (openVino)
+        {
+            // Provider OpenVINO lỗi lúc tạo session (vd thiếu driver iGPU): chạy tiếp bằng CPU.
+            Console.Error.WriteLine("[WARN] Tạo session với OpenVINO thất bại - chuyển sang CPU.");
+            using var cpuOptions = new SessionOptions();
+            _session = new InferenceSession(modelPath, cpuOptions);
+        }
         _inputName = _session.InputMetadata.Keys.First();
         // Ưu tiên kích thước ghi trong model (NCHW: [1, 3, H, W]) để không phải sửa
         // cấu hình mỗi lần export model với imgsz khác. Nếu model dùng kích thước
@@ -450,6 +476,13 @@ public sealed class YoloOnnxDetector : IDisposable
 
             foreach (var other in kept)
             {
+                // Chỉ lọc box lồng nhau khi cùng lớp; trên dây chuyền nhiều linh kiện,
+                // part nhỏ thuộc lớp khác nằm phía trước part lớn vẫn phải giữ lại.
+                if (current.ClassId != other.ClassId)
+                {
+                    continue;
+                }
+
                 double areaOther = Math.Max(1.0, other.Box.Width * other.Box.Height);
                 double smaller = Math.Min(areaCur, areaOther);
                 double larger = Math.Max(areaCur, areaOther);
