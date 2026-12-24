@@ -106,6 +106,7 @@ public sealed partial class PaintlineGroundTruth
     }
 
     public int ClusterSize => _clusterSize;
+    public int NumClusters => _racks.Length;
     public double Duration => _duration;
 
     /// <summary>

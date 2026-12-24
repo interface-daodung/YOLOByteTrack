@@ -156,6 +156,99 @@ public sealed class DualVideoGroundTruthTests
     }
 
     [Fact]
+    public void DualCamFusionCounter_ComputeWindowForVideo_ScalesWithVideoDuration()
+    {
+        Assert.Equal((52, 24), DualCamFusionCounter.ComputeWindowForVideo(1650, 22));
+        Assert.Equal((1387, 640), DualCamFusionCounter.ComputeWindowForVideo(44000, 22));
+        Assert.Equal(
+            (DualCamFusionCounter.DefaultClusterWindowFrames, DualCamFusionCounter.DefaultIdleGapFrames),
+            DualCamFusionCounter.ComputeWindowForVideo(0, 22));
+        Assert.Equal(
+            (DualCamFusionCounter.DefaultClusterWindowFrames, DualCamFusionCounter.DefaultIdleGapFrames),
+            DualCamFusionCounter.ComputeWindowForVideo(1650, 0));
+    }
+
+    [Fact]
+    public void DualCamFusionCounter_SlowVideo_WithIntraClusterGapsAndCamDrift_FusesToExactEight()
+    {
+        // Mô phỏng paint_conveyor_real (44000 frame / 22 chùm @ 30fps):
+        // 1 chùm kéo dài ~19.3s (~580 frames), khoảng nghỉ giữa các hàng trong cùng chùm ~6s (180 frames),
+        // và 1 mảng bị Cam 2 đếm trễ hơn Cam 1 đúng 1.8s (54 frames).
+        var (win, idle) = DualCamFusionCounter.ComputeWindowForVideo(44000, 22);
+        var fusion = new DualCamFusionCounter(win, idle);
+
+        long[] rowFrames = [1000, 1180, 1360, 1540];
+        for (int r = 0; r < rowFrames.Length; r++)
+        {
+            long f = rowFrames[r];
+            fusion.AddEvent(1, f, 0.30f, "COVER_BODY_RH");
+            fusion.AddEvent(1, f, 0.70f, "COVER_BODY_RH");
+
+            long cam2Offset = r == 1 ? 54 : 0; // lệch 1.8s vượt quá ngưỡng 24/52 cũ
+            fusion.AddEvent(2, f + cam2Offset, 0.30f, "COVER_BODY_RH");
+            fusion.AddEvent(2, f + cam2Offset, 0.70f, "COVER_BODY_RH");
+        }
+
+        // Sau khi chùm kết thúc xa (> idleGap), đóng chùm tự động
+        fusion.AdvanceFrame(2500);
+
+        var snap = fusion.Snapshot();
+        Assert.Equal(8, snap.Cam1Total);
+        Assert.Equal(8, snap.Cam2Total);
+        Assert.Equal(8, snap.FusionTotal); // KHÔNG bị xé thành 2 cửa sổ cộng dư thành 9 hoặc 10
+        Assert.Equal(1, snap.ClustersFused);
+        Assert.Equal(8, snap.FusionByClass["COVER_BODY_RH"]);
+
+        // Đối chiếu ngược: với cửa sổ cố định cũ (52, 24), chính kịch bản này bị xé và đếm dư!
+        var legacy = new DualCamFusionCounter(52, 24);
+        for (int r = 0; r < rowFrames.Length; r++)
+        {
+            long f = rowFrames[r];
+            legacy.AddEvent(1, f, 0.30f, "COVER_BODY_RH");
+            legacy.AddEvent(1, f, 0.70f, "COVER_BODY_RH");
+
+            long cam2Offset = r == 1 ? 54 : 0;
+            legacy.AddEvent(2, f + cam2Offset, 0.30f, "COVER_BODY_RH");
+            legacy.AddEvent(2, f + cam2Offset, 0.70f, "COVER_BODY_RH");
+        }
+        legacy.Flush();
+        Assert.True(legacy.Snapshot().FusionTotal > 8);
+    }
+
+    [Fact]
+    public void DualCamFusionCounter_ClusterCommitted_FlagsMismatchesAccurately()
+    {
+        var fusion = new DualCamFusionCounter(52, 24);
+        var committed = new List<FusionClusterEvent>();
+        fusion.ClusterCommitted += ev => committed.Add(ev);
+
+        // Chùm 1: cân bằng (C1 = C2 mỗi tầng)
+        fusion.AddEvent(1, 100, 0.25f, "COVER_MASK");
+        fusion.AddEvent(2, 101, 0.25f, "COVER_MASK");
+        fusion.AddEvent(1, 102, 0.75f, "COVER_MASK");
+        fusion.AddEvent(2, 103, 0.75f, "COVER_MASK");
+
+        // Chùm 2: lệch tầng Upper (C1=2, C2=1)
+        fusion.AddEvent(1, 300, 0.25f, "COVER_BODY_RH");
+        fusion.AddEvent(1, 301, 0.28f, "COVER_BODY_RH");
+        fusion.AddEvent(2, 301, 0.26f, "COVER_BODY_RH");
+        fusion.AddEvent(1, 302, 0.75f, "COVER_BODY_RH");
+        fusion.AddEvent(2, 302, 0.75f, "COVER_BODY_RH");
+        fusion.Flush();
+
+        Assert.Equal(2, committed.Count);
+        Assert.False(committed[0].HasMismatch);
+        Assert.Equal(2, committed[0].FusedCount);
+        Assert.True(committed[1].HasMismatch);
+        Assert.Equal(300, committed[1].StartFrame);
+        Assert.Equal(302, committed[1].EndFrame);
+        Assert.Equal(2, committed[1].UpperCam1);
+        Assert.Equal(1, committed[1].UpperCam2);
+        Assert.Equal(3, committed[1].FusedCount);
+        Assert.Equal("COVER_BODY_RH", committed[1].WinningClass);
+    }
+
+    [Fact]
     public void ByteTracker_Reset_And_ClassAwareCenterDistance()
     {
         var tracker = new ByteTracker(new TrackerSettings

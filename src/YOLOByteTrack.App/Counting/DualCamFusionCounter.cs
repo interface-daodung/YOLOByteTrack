@@ -11,20 +11,40 @@ public sealed record FusionSnapshot(
     Dictionary<string, int> Cam2ByClass,
     Dictionary<string, int> FusionByClass);
 
+public sealed record FusionClusterEvent(
+    long StartFrame,
+    long EndFrame,
+    int UpperCam1,
+    int UpperCam2,
+    int LowerCam1,
+    int LowerCam2,
+    int FusedCount,
+    string WinningClass,
+    IReadOnlyDictionary<string, int> Votes)
+{
+    public bool HasMismatch => UpperCam1 != UpperCam2 || LowerCam1 != LowerCam2;
+}
+
 /// <summary>
 /// Hợp nhất kết quả đếm từ 2 mắt camera đối diện (Cam 1: front_line, Cam 2: front_line_close)
 /// theo từng chùm (cluster) và từng tầng (Upper/Lower).
 /// Vì 2 camera nằm đối diện qua tâm x=0 nên cùng thấy 2 linh kiện bên mép và che khuất nửa kia.
-/// - Gom các lần cắt vạch của 2 cam trong cùng cửa sổ chùm (~1.25s / 38 frame ở 30 FPS).
+/// - Gom các lần cắt vạch của 2 cam trong cùng cửa sổ chùm (mặc định 52/24 frame cho video 55s / 22 chùm,
+///   và tự co giãn theo thời lượng video qua <see cref="ComputeWindowForVideo"/>).
 /// - Với mỗi tầng (Upper: y &lt; 0.5, Lower: y &gt;= 0.5): lấy max(Cam1, Cam2) để vừa chống đếm thiếu do che khuất
 ///   vừa tránh đếm x2 các linh kiện mà cả 2 cam cùng nhìn thấy.
 /// - Lớp của cả chùm được chốt theo đa số phiếu (majority vote) từ cả 2 cam.
 /// </summary>
 public sealed class DualCamFusionCounter
 {
+    public const long DefaultClusterWindowFrames = 52;
+    public const long DefaultIdleGapFrames = 24;
+    // Tỉ lệ tham chiếu trên video gốc (1650 frame / 22 chùm = 75 frame/chùm).
+    private const double ReferenceFramesPerCluster = 75.0;
+
     private readonly object _gate = new();
-    private readonly long _clusterWindowFrames;
-    private readonly long _idleGapFrames;
+    private long _clusterWindowFrames;
+    private long _idleGapFrames;
     private readonly Dictionary<string, int> _cam1ByClass = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _cam2ByClass = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _fusionByClass = new(StringComparer.OrdinalIgnoreCase);
@@ -44,19 +64,60 @@ public sealed class DualCamFusionCounter
     private int _activeLowerCam2;
     private readonly Dictionary<string, int> _activeVotes = new(StringComparer.OrdinalIgnoreCase);
 
-    public DualCamFusionCounter(long clusterWindowFrames = 52, long idleGapFrames = 24)
+    /// <summary>Phát ra mỗi khi một cửa sổ chùm được chốt (gọi ngoài lock để an toàn khi ghi log).</summary>
+    public event Action<FusionClusterEvent>? ClusterCommitted;
+
+    public long ClusterWindowFrames { get { lock (_gate) { return _clusterWindowFrames; } } }
+    public long IdleGapFrames { get { lock (_gate) { return _idleGapFrames; } } }
+
+    public DualCamFusionCounter(
+        long clusterWindowFrames = DefaultClusterWindowFrames,
+        long idleGapFrames = DefaultIdleGapFrames)
     {
-        _clusterWindowFrames = Math.Max(5, clusterWindowFrames);
-        _idleGapFrames = Math.Max(4, idleGapFrames);
+        ConfigureWindow(clusterWindowFrames, idleGapFrames);
+    }
+
+    /// <summary>
+    /// Tính động kích thước cửa sổ chùm và khoảng nghỉ theo tổng số frame của 1 vòng video và số chùm.
+    /// Ví dụ: 1650 frame / 22 chùm -> (52, 24); 44000 frame / 22 chùm -> (1387, 640).
+    /// </summary>
+    public static (long ClusterWindowFrames, long IdleGapFrames) ComputeWindowForVideo(
+        long totalFramesPerLoop,
+        int numClusters)
+    {
+        if (totalFramesPerLoop <= 0 || numClusters <= 0)
+        {
+            return (DefaultClusterWindowFrames, DefaultIdleGapFrames);
+        }
+
+        double framesPerCluster = totalFramesPerLoop / (double)numClusters;
+        long clusterWindow = Math.Max(5, (long)Math.Round(framesPerCluster * (DefaultClusterWindowFrames / ReferenceFramesPerCluster)));
+        long idleGap = Math.Max(4, (long)Math.Round(framesPerCluster * (DefaultIdleGapFrames / ReferenceFramesPerCluster)));
+        if (idleGap > clusterWindow)
+        {
+            idleGap = clusterWindow;
+        }
+
+        return (clusterWindow, idleGap);
+    }
+
+    public void ConfigureWindow(long clusterWindowFrames, long idleGapFrames)
+    {
+        lock (_gate)
+        {
+            _clusterWindowFrames = Math.Max(5, clusterWindowFrames);
+            _idleGapFrames = Math.Clamp(idleGapFrames, 4, _clusterWindowFrames);
+        }
     }
 
     public void AddEvent(int camIndex, long frameIdx, float normalizedY, string className)
     {
+        FusionClusterEvent? committed = null;
         lock (_gate)
         {
             if (_hasActive && ShouldCommitUnsafe(frameIdx))
             {
-                CommitActiveUnsafe();
+                committed = CommitActiveUnsafe();
             }
 
             if (!_hasActive)
@@ -88,16 +149,27 @@ public sealed class DualCamFusionCounter
 
             _activeVotes[className] = _activeVotes.GetValueOrDefault(className) + 1;
         }
+
+        if (committed is not null)
+        {
+            ClusterCommitted?.Invoke(committed);
+        }
     }
 
     public void AdvanceFrame(long frameIdx)
     {
+        FusionClusterEvent? committed = null;
         lock (_gate)
         {
             if (_hasActive && ShouldCommitUnsafe(frameIdx))
             {
-                CommitActiveUnsafe();
+                committed = CommitActiveUnsafe();
             }
+        }
+
+        if (committed is not null)
+        {
+            ClusterCommitted?.Invoke(committed);
         }
     }
 
@@ -107,12 +179,18 @@ public sealed class DualCamFusionCounter
 
     public void Flush()
     {
+        FusionClusterEvent? committed = null;
         lock (_gate)
         {
             if (_hasActive)
             {
-                CommitActiveUnsafe();
+                committed = CommitActiveUnsafe();
             }
+        }
+
+        if (committed is not null)
+        {
+            ClusterCommitted?.Invoke(committed);
         }
     }
 
@@ -164,21 +242,30 @@ public sealed class DualCamFusionCounter
         }
     }
 
-    private void CommitActiveUnsafe()
+    private FusionClusterEvent? CommitActiveUnsafe()
     {
+        FusionClusterEvent? ev = null;
         int fused = Math.Max(_activeUpperCam1, _activeUpperCam2) + Math.Max(_activeLowerCam1, _activeLowerCam2);
         if (fused > 0)
         {
             _committedFusionTotal += fused;
             _clustersFused++;
-            if (_activeVotes.Count > 0)
+            string winner = _activeVotes.Count > 0 ? GetWinningClassUnsafe() : string.Empty;
+            if (winner.Length > 0)
             {
-                string winner = GetWinningClassUnsafe();
-                if (winner.Length > 0)
-                {
-                    _fusionByClass[winner] = _fusionByClass.GetValueOrDefault(winner) + fused;
-                }
+                _fusionByClass[winner] = _fusionByClass.GetValueOrDefault(winner) + fused;
             }
+
+            ev = new FusionClusterEvent(
+                _activeStartFrame,
+                _activeLastFrame,
+                _activeUpperCam1,
+                _activeUpperCam2,
+                _activeLowerCam1,
+                _activeLowerCam2,
+                fused,
+                winner,
+                new Dictionary<string, int>(_activeVotes, StringComparer.OrdinalIgnoreCase));
         }
 
         _hasActive = false;
@@ -186,6 +273,7 @@ public sealed class DualCamFusionCounter
         _activeLastFrame = 0;
         _activeUpperCam1 = _activeUpperCam2 = _activeLowerCam1 = _activeLowerCam2 = 0;
         _activeVotes.Clear();
+        return ev;
     }
 
     private string GetWinningClassUnsafe()

@@ -198,7 +198,40 @@ var cam2CounterSettings = new CounterSettings
 var tracker2 = new ByteTracker(settings.Tracker);
 var trailStore2 = new TrackTrailStore(settings.Trail);
 var counter2 = new LineCounter(cam2CounterSettings);
-var fusionCounter = new DualCamFusionCounter(clusterWindowFrames: 52, idleGapFrames: 24);
+var fusionCounter = new DualCamFusionCounter();
+fusionCounter.ClusterCommitted += ev =>
+{
+    if (!ev.HasMismatch) return;
+    var voteText = string.Join(", ", ev.Votes.Select(kv => $"{kv.Key}:{kv.Value}"));
+    Console.WriteLine(
+        $"[FUSION MISMATCH] frames {ev.StartFrame}..{ev.EndFrame} ({ev.WinningClass}) | " +
+        $"U: C1={ev.UpperCam1}/C2={ev.UpperCam2} | L: C1={ev.LowerCam1}/C2={ev.LowerCam2} | " +
+        $"fused={ev.FusedCount} | votes=[{voteText}]");
+};
+void ConfigureFusionWindowForVideo()
+{
+    if (dualVideo is null || dualVideo.TotalFrames <= 0)
+    {
+        fusionCounter.ConfigureWindow(
+            DualCamFusionCounter.DefaultClusterWindowFrames,
+            DualCamFusionCounter.DefaultIdleGapFrames);
+        return;
+    }
+
+    var (windowFrames, idleGapFrames) = DualCamFusionCounter.ComputeWindowForVideo(
+        dualVideo.TotalFrames,
+        paintlineGt.NumClusters);
+    fusionCounter.ConfigureWindow(windowFrames, idleGapFrames);
+    double fps = dualVideo.Fps > 0 ? dualVideo.Fps : 30.0;
+    Console.WriteLine(
+        $"[INFO] Fusion window: {windowFrames} frames ({windowFrames / fps:F1}s), " +
+        $"idleGap: {idleGapFrames} frames ({idleGapFrames / fps:F1}s) " +
+        $"({dualVideo.TotalFrames} frames / {paintlineGt.NumClusters} chùm)");
+}
+if (activeMode == "video" && dualVideo is not null)
+{
+    ConfigureFusionWindowForVideo();
+}
 
 var logger = new ProductLogService(settings.Counter.LogCsvPath);
 
@@ -265,6 +298,7 @@ void ResetPipelineState()
         if (activeMode == "video" && dualVideo is not null)
         {
             dualVideo.ResetToStart();
+            ConfigureFusionWindowForVideo();
         }
         state.Reset();
         state.SetMode(activeMode, counter.Direction);
@@ -305,6 +339,7 @@ async Task<ModeSwitchResult> SwitchModeAsync(string targetMode, bool? nextRealTi
             fusionCounter.Reset();
             paintlineGt.Reset();
             dualVideo.ResetToStart();
+            ConfigureFusionWindowForVideo();
             processedFrames = 0;
             skippedFrames = 0;
             sumInferMs = 0;
