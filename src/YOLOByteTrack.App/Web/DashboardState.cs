@@ -18,6 +18,11 @@ public sealed class DashboardSnapshot
     public string? RtspUrl { get; init; }
     public string ModelId { get; init; } = "-";
     public string ModelName { get; init; } = "-";
+    public string DeviceId { get; init; } = "cpu";
+    public string DeviceKind { get; init; } = "cpu";
+    public string DeviceName { get; init; } = "-";
+    public string DeviceProvider { get; init; } = "-";
+    public string BackendName { get; init; } = ComputeDeviceCatalog.BackendName;
     public string Mode { get; init; } = "rtsp";
     public long FrameIdx { get; init; }
     public long TotalFrames { get; init; }
@@ -113,6 +118,10 @@ public sealed class DashboardState
     private string? _pingTarget;
     private string _modelId = "-";
     private string _modelName = "-";
+    private string _deviceId = "cpu";
+    private string _deviceKind = "cpu";
+    private string _deviceName = "-";
+    private string _deviceProvider = "-";
     private RuntimeSettings? _runtime;
 
     /// <summary>Gắn cấu hình runtime để /api/stats trả kèm trạng thái các nút điều khiển demo.</summary>
@@ -156,6 +165,18 @@ public sealed class DashboardState
         {
             _modelId = id;
             _modelName = name;
+        }
+    }
+
+    /// <summary>Cập nhật thiết bị suy luận thực tế (CPU / VGA / iGPU) và provider đang chạy.</summary>
+    public void SetDevice(string id, string kind, string name, string provider)
+    {
+        lock (_gate)
+        {
+            _deviceId = id;
+            _deviceKind = kind;
+            _deviceName = name;
+            _deviceProvider = provider;
         }
     }
 
@@ -341,6 +362,17 @@ public sealed class DashboardState
         }
     }
 
+    /// <summary>Cập nhật ảnh JPEG preview cam 1 từ luồng render nền mà không làm lệch bộ đếm frame.</summary>
+    public void PublishPreviewJpeg(byte[] jpeg)
+    {
+        lock (_gate)
+        {
+            _jpeg = jpeg;
+            _sequence++;
+            Monitor.PulseAll(_gate);
+        }
+    }
+
     public void AddCount(CountEvent ev)
     {
         lock (_gate)
@@ -425,6 +457,11 @@ public sealed class DashboardState
                 RtspUrl = _rtspUrl,
                 ModelId = _modelId,
                 ModelName = _modelName,
+                DeviceId = _deviceId,
+                DeviceKind = _deviceKind,
+                DeviceName = _deviceName,
+                DeviceProvider = _deviceProvider,
+                BackendName = ComputeDeviceCatalog.BackendName,
                 Mode = _mode,
                 FrameIdx = _frameIdx,
                 TotalFrames = _totalFrames,

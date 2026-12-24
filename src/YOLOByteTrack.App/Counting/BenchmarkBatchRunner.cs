@@ -47,7 +47,9 @@ public sealed record BenchmarkMetricsSnapshot(
     Dictionary<string, int> Cam1ByClass,
     Dictionary<string, int> Cam2ByClass,
     Dictionary<string, int> FusionByClass,
-    Dictionary<string, int> GroundTruthByClass);
+    Dictionary<string, int> GroundTruthByClass,
+    string Device = "",
+    string Provider = "");
 
 /// <summary>
 /// Điều phối chạy Benchmark tuần tự tất cả model trong models/model.json trên cùng thời lượng
@@ -517,7 +519,8 @@ public sealed class BenchmarkBatchRunner
         double acc = ComputeAccuracyPct(m.FusionCount, m.GroundTruth);
         double perClassAcc = ComputePerClassAccuracy(m.FusionByClass, m.GroundTruthByClass);
         string pacingLabel = realTimePacing ? "RT-skip" : "seq";
-        string notes = $"batch · {pacingLabel} · {m.ConveyorElapsedSec:F0}s (wall {m.WallElapsedSec:F0}s) · skip {skipPct:F1}%";
+        string devTag = string.IsNullOrWhiteSpace(m.Device) ? "" : $"{m.Device.ToUpperInvariant()} · ";
+        string notes = $"batch · {devTag}{pacingLabel} · {m.ConveyorElapsedSec:F0}s (wall {m.WallElapsedSec:F0}s) · skip {skipPct:F1}%";
 
         return new BenchmarkRecord(
             entry.Id,
@@ -545,7 +548,9 @@ public sealed class BenchmarkBatchRunner
             Cam1ByClass: new Dictionary<string, int>(m.Cam1ByClass, StringComparer.OrdinalIgnoreCase),
             Cam2ByClass: new Dictionary<string, int>(m.Cam2ByClass, StringComparer.OrdinalIgnoreCase),
             FusionByClass: new Dictionary<string, int>(m.FusionByClass, StringComparer.OrdinalIgnoreCase),
-            GroundTruthByClass: new Dictionary<string, int>(m.GroundTruthByClass, StringComparer.OrdinalIgnoreCase));
+            GroundTruthByClass: new Dictionary<string, int>(m.GroundTruthByClass, StringComparer.OrdinalIgnoreCase),
+            Device: m.Device,
+            Provider: m.Provider);
     }
 
     public static double ComputeAccuracyPct(int counted, int groundTruth)

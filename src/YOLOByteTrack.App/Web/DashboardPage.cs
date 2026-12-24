@@ -195,6 +195,55 @@ public static class DashboardPage
     font-size:10.5px;color:var(--faint);word-break:break-all;
   }
 
+  /* ===== Chọn động cơ suy luận (CPU / VGA / iGPU) ===== */
+  .device-grid{display:grid;grid-template-columns:1fr;gap:7px}
+  .device-btn{
+    display:flex;flex-direction:column;align-items:flex-start;gap:3px;width:100%;
+    text-align:left;padding:9px 11px;border-radius:var(--radius-sm);
+    background:var(--bg-deep);border:1px solid var(--line);color:var(--paper);
+    font-family:var(--font-body);font-weight:400;cursor:pointer;
+    transition:border-color .15s,background .15s,opacity .15s;
+  }
+  .device-btn:hover:not(:disabled){border-color:var(--signal);background:rgba(242,183,5,.05)}
+  .device-btn.active{
+    border-color:var(--signal);background:rgba(242,183,5,.10);
+    box-shadow:inset 3px 0 0 var(--signal);
+  }
+  .device-btn.unavailable{opacity:.52;cursor:not-allowed;background:rgba(14,13,17,.6)}
+  .device-btn:disabled:not(.unavailable){opacity:.6;cursor:progress}
+  .device-btn-top{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%}
+  .device-btn-title{
+    display:inline-flex;align-items:center;gap:7px;
+    font-family:var(--font-ui);font-size:12.5px;font-weight:600;letter-spacing:.02em;color:var(--paper);
+  }
+  .device-dot{width:7px;height:7px;border-radius:50%;background:var(--faint);flex:none}
+  .device-btn.ready .device-dot{background:var(--muted)}
+  .device-btn.active .device-dot{background:var(--run);box-shadow:0 0 7px rgba(74,222,128,.65)}
+  .device-btn.unavailable .device-dot{background:var(--alarm);opacity:.55}
+  .device-state{
+    font-family:var(--font-mono);font-size:10px;padding:1px 6px;border-radius:3px;
+    border:1px solid var(--line);color:var(--muted);white-space:nowrap;
+  }
+  .device-btn.active .device-state{border-color:rgba(242,183,5,.55);color:var(--signal);background:rgba(242,183,5,.1)}
+  .device-btn.unavailable .device-state{border-color:rgba(255,107,94,.3);color:var(--faint)}
+  .device-name{
+    font-size:11.5px;color:var(--paper);width:100%;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  }
+  .device-btn.unavailable .device-name{color:var(--faint)}
+  .device-sub{
+    font-family:var(--font-mono);font-size:10.5px;color:var(--faint);
+    line-height:1.35;width:100%;
+  }
+  .bm-dev-badge{
+    display:inline-block;padding:1px 6px;border-radius:3px;font-family:var(--font-mono);
+    font-size:10px;font-weight:600;border:1px solid var(--line);color:var(--muted);
+    background:var(--bg-deep);white-space:nowrap;
+  }
+  .bm-dev-badge.vga{border-color:rgba(74,222,128,.45);color:var(--run);background:rgba(74,222,128,.08)}
+  .bm-dev-badge.igpu{border-color:rgba(242,183,5,.45);color:var(--signal);background:rgba(242,183,5,.08)}
+  .bm-dev-badge.cpu{border-color:var(--line);color:var(--muted)}
+
   /* ===== Cấu hình demo ===== */
   .cfg{padding:10px 14px 14px;display:flex;flex-direction:column;gap:2px}
   .cfg-row{display:flex;flex-direction:column;gap:5px;padding:6px 0}
@@ -498,6 +547,7 @@ public static class DashboardPage
         <thead>
           <tr>
             <th>Model</th>
+            <th>Thiết bị</th>
             <th>FPS</th>
             <th>Infer</th>
             <th>Skip %</th>
@@ -511,7 +561,7 @@ public static class DashboardPage
             <th>Lúc</th>
           </tr>
         </thead>
-        <tbody id="bmTableBody"><tr><td colspan="12" class="empty">Chưa có dữ liệu benchmark.</td></tr></tbody>
+        <tbody id="bmTableBody"><tr><td colspan="13" class="empty">Chưa có dữ liệu benchmark.</td></tr></tbody>
       </table>
     </div>
     <p class="hint bm-file-hint" id="bmFileHint">Nhấn vào 1 dòng để xem chi tiết số đếm từng lớp so với thực tế (GT).</p>
@@ -571,6 +621,16 @@ public static class DashboardPage
       </div>
     </section>
 
+    <section class="card device-card">
+      <div class="card-head"><h2>Động cơ suy luận</h2><span class="hint" id="device-active">–</span></div>
+      <div class="cfg">
+        <div class="device-grid" id="device-grid">
+          <p class="empty">Đang dò phần cứng CPU / VGA / iGPU…</p>
+        </div>
+        <p class="hint source-msg cfg-msg" id="device-msg">Đổi giữa CPU, VGA và iGPU ngay lúc chạy để so sánh tốc độ.</p>
+      </div>
+    </section>
+
     <section class="card source-card">
       <div class="card-head"><h2>Đổi link RTSP</h2><span class="hint" id="source-type">–</span></div>
       <form class="source-form" id="source-form" autocomplete="off">
@@ -601,7 +661,7 @@ public static class DashboardPage
 </main>
 
 <footer>
-  <span>API: <code>/api/stats</code> · <code>/stream.mjpg</code> · <a href="/view" target="_blank" rel="noopener">xem stream thô</a> · <code>POST /api/reset</code> · <code>POST /api/source</code> · <code>/api/models</code> · <code>/api/config</code></span>
+  <span>API: <code>/api/stats</code> · <code>/stream.mjpg</code> · <a href="/view" target="_blank" rel="noopener">xem stream thô</a> · <code>POST /api/reset</code> · <code>POST /api/source</code> · <code>/api/models</code> · <code>/api/devices</code> · <code>/api/config</code></span>
   <span id="updated">–</span>
 </footer>
 
@@ -809,6 +869,18 @@ public static class DashboardPage
         renderModelInfo();
       }
       modelActive.textContent = s.modelName || s.modelId;
+    }
+
+    // Đồng bộ thiết bị suy luận (CPU / VGA / iGPU) nếu đổi từ client khác.
+    if (!deviceBusy && s.deviceId && s.deviceId !== '-') {
+      if (currentDeviceId !== s.deviceId || currentDeviceProvider !== (s.deviceProvider || '')) {
+        currentDeviceId = s.deviceId;
+        currentDeviceProvider = s.deviceProvider || '';
+        renderDevices();
+      }
+      deviceActive.textContent = (s.deviceProvider && s.deviceProvider !== '-')
+        ? s.deviceProvider
+        : s.deviceId.toUpperCase();
     }
     $('meta-fps').textContent = (s.fps || 0).toFixed(1);
     $('meta-frames').textContent = fmt(s.frames);
@@ -1051,6 +1123,134 @@ public static class DashboardPage
     }
   });
 
+  // --- Chọn động cơ suy luận (CPU / VGA / iGPU): tự dò phần cứng & đổi live ---
+  const deviceGrid = $('device-grid');
+  const deviceMsg = $('device-msg');
+  const deviceActive = $('device-active');
+  let devices = [];
+  let currentDeviceId = '';
+  let currentDeviceProvider = '';
+  let deviceBusy = false;
+  let devicesLoaded = false;
+
+  function setDeviceMsg(text, kind) {
+    if (!deviceMsg) return;
+    deviceMsg.textContent = text;
+    deviceMsg.className = 'hint source-msg cfg-msg' + (kind ? ' ' + kind : '');
+  }
+
+  function renderDevices() {
+    if (!deviceGrid) return;
+    if (!devices.length) {
+      deviceGrid.innerHTML = '<p class="empty">Không đọc được danh sách thiết bị.</p>';
+      return;
+    }
+
+    deviceGrid.replaceChildren(...devices.map(function (d) {
+      const isActive = currentDeviceId && d.id.toLowerCase() === currentDeviceId.toLowerCase();
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'device-btn ' + (d.available ? (isActive ? 'active' : 'ready') : 'unavailable');
+      btn.disabled = !d.available || deviceBusy || batchWasRunning;
+      btn.title = d.available
+        ? (isActive ? 'Đang chạy trên ' + d.name : 'Nhấn để chuyển sang ' + d.label + ' · ' + d.name)
+        : (d.unavailableReason || 'Không khả dụng trên máy này');
+
+      const top = document.createElement('div');
+      top.className = 'device-btn-top';
+      const title = document.createElement('span');
+      title.className = 'device-btn-title';
+      const dot = document.createElement('span');
+      dot.className = 'device-dot';
+      const lbl = document.createElement('span');
+      lbl.textContent = d.label;
+      title.append(dot, lbl);
+
+      const st = document.createElement('span');
+      st.className = 'device-state';
+      st.textContent = !d.available ? 'Không có' : (isActive ? 'Đang chạy' : 'Sẵn sàng');
+      top.append(title, st);
+
+      const name = document.createElement('div');
+      name.className = 'device-name';
+      name.textContent = d.name;
+
+      const sub = document.createElement('div');
+      sub.className = 'device-sub';
+      sub.textContent = d.available
+        ? (isActive && currentDeviceProvider ? currentDeviceProvider + (d.detail ? ' · ' + d.detail.split('·')[0].trim() : '') : (d.detail || ''))
+        : (d.unavailableReason || 'Không phát hiện trên máy này.');
+
+      btn.append(top, name, sub);
+      if (d.available) {
+        btn.addEventListener('click', function () {
+          switchDevice(d);
+        });
+      }
+      return btn;
+    }));
+  }
+
+  async function loadDevices() {
+    try {
+      const res = await fetch('/api/devices', { cache: 'no-store' });
+      if (!res.ok) return;
+      const data = await res.json();
+      devices = data.devices || [];
+      if (!deviceBusy && data.current) {
+        currentDeviceId = data.current;
+      }
+      if (!deviceBusy && data.provider) {
+        currentDeviceProvider = data.provider;
+      }
+      if (deviceActive) {
+        deviceActive.textContent = currentDeviceProvider || (currentDeviceId ? currentDeviceId.toUpperCase() : '–');
+      }
+      renderDevices();
+      devicesLoaded = true;
+    } catch (err) {
+      // Thử lại ở lần đồng bộ sau.
+    }
+  }
+
+  async function switchDevice(target) {
+    if (deviceBusy || !target || !target.available) return;
+    if (currentDeviceId && target.id.toLowerCase() === currentDeviceId.toLowerCase()) return;
+
+    deviceBusy = true;
+    renderDevices();
+    setDeviceMsg('Đang nạp lại model trên ' + target.label + ' (' + target.name + ')…', '');
+    try {
+      const res = await fetch('/api/devices', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: target.id })
+      });
+      let data = {};
+      try { data = await res.json(); } catch (err) { data = {}; }
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || ('HTTP ' + res.status));
+      }
+
+      currentDeviceId = data.id || target.id;
+      currentDeviceProvider = data.provider || '';
+      if (deviceActive) {
+        deviceActive.textContent = currentDeviceProvider || currentDeviceId.toUpperCase();
+      }
+      if (data.fellBackToCpu) {
+        setDeviceMsg(data.warning || ('Đã chuyển về CPU (' + currentDeviceProvider + ').'), 'err');
+      } else {
+        setDeviceMsg('Đã chuyển sang ' + target.label + ' · ' + (data.provider || target.name) + '.', 'ok');
+      }
+      await refresh();
+    } catch (err) {
+      setDeviceMsg(err && err.message ? err.message : 'Không thể đổi thiết bị.', 'err');
+    } finally {
+      deviceBusy = false;
+      renderDevices();
+    }
+  }
+
   $('reset').addEventListener('click', async function () {
     if (!confirm('Đặt lại toàn bộ số đếm về 0?')) {
       return;
@@ -1226,6 +1426,9 @@ public static class DashboardPage
     }
     if (!modelLoaded) {
       loadModels();
+    }
+    if (!devicesLoaded) {
+      loadDevices();
     }
   }, 3000);
 
@@ -1459,7 +1662,7 @@ public static class DashboardPage
         bmRealTimeChk.checked = d.realTimePacing;
       }
       if (modeVideoBtn && d.dualVideoAvailable === false) {
-        modeVideoBtn.title = 'Chưa tìm thấy data/paint_conveyor_cam1.mp4 và cam2.mp4';
+        modeVideoBtn.title = 'Chưa tìm thấy cặp video đồng bộ cam1/cam2 trong data/';
       }
     } catch {}
   }
@@ -1537,7 +1740,7 @@ public static class DashboardPage
     lastBmList = list || [];
     if (!bmTableBody) return;
     if (!lastBmList.length) {
-      bmTableBody.innerHTML = '<tr><td colspan="12" class="empty">Chưa có dữ liệu benchmark.</td></tr>';
+      bmTableBody.innerHTML = '<tr><td colspan="13" class="empty">Chưa có dữ liệu benchmark.</td></tr>';
       return;
     }
 
@@ -1548,6 +1751,10 @@ public static class DashboardPage
       const b = slice[i];
       const isBest = i === bestIdx;
       const isErr = b.status === 'error';
+      const devRaw = String(b.device || '').toLowerCase();
+      const devCls = devRaw.startsWith('vga') ? 'vga' : (devRaw.startsWith('igpu') ? 'igpu' : 'cpu');
+      const devLabel = devRaw ? devRaw.toUpperCase() : '–';
+      const devTitle = b.provider ? (devLabel + ' · ' + b.provider) : devLabel;
       const c12 = (b.cam1Count || b.cam2Count) ? `${b.cam1Count || 0} / ${b.cam2Count || 0}` : '–';
       const accPair = isErr ? 'Lỗi' : (b.perClassAccuracyPct ? `${b.accuracyPct}% / ${b.perClassAccuracyPct}%` : `${b.accuracyPct}%`);
       const inferTxt = b.avgInferMs ? `${Number(b.avgInferMs).toFixed(0)}ms` : '–';
@@ -1556,6 +1763,7 @@ public static class DashboardPage
       const badge = isBest ? '<span class="bm-best-badge">★ Tốt nhất</span>' : '';
       rows.push(`<tr class="bm-row${isBest ? ' best' : ''}" data-bm-idx="${i}">` +
         `<td class="bm-model">${badge}${esc(b.modelName)}</td>` +
+        `<td><span class="bm-dev-badge ${devCls}" title="${esc(devTitle)}">${esc(devLabel)}</span></td>` +
         `<td class="num">${esc(b.fps)}</td>` +
         `<td class="num">${inferTxt}</td>` +
         `<td class="num${Number(b.skipPct || 0) >= 50 ? ' warn' : ''}">${skipTxt}</td>` +
@@ -1569,7 +1777,7 @@ public static class DashboardPage
         `<td class="num muted">${new Date(b.timestamp).toLocaleTimeString('vi-VN')}</td>` +
         `</tr>`);
       if (expandedBmIdx === i) {
-        rows.push(`<tr class="bm-detail"><td colspan="12">${renderClassBreakdownHtml(b)}</td></tr>`);
+        rows.push(`<tr class="bm-detail"><td colspan="13">${renderClassBreakdownHtml(b)}</td></tr>`);
       }
     }
     bmTableBody.innerHTML = rows.join('');
@@ -1630,6 +1838,7 @@ public static class DashboardPage
       if (batchWasRunning && !running) {
         await loadBenchmarks();
         await loadModels();
+        renderDevices();
       } else if (running && st.results && st.results.length > 0 && (st.results.length !== window.__lastBatchResultCount)) {
         window.__lastBatchResultCount = st.results.length;
         await loadBenchmarks();
@@ -1637,7 +1846,9 @@ public static class DashboardPage
       if (!running) {
         window.__lastBatchResultCount = 0;
       }
+      const changedRun = batchWasRunning !== running;
       batchWasRunning = running;
+      if (changedRun) renderDevices();
     } catch {}
   }
 
@@ -1747,6 +1958,7 @@ public static class DashboardPage
   loadBenchmarks();
   loadConfig();
   loadModels();
+  loadDevices();
   refresh();
   scheduleStatsPoll();
 })();

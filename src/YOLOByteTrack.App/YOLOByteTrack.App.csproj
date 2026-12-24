@@ -6,10 +6,15 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- Backend suy luận ONNX: DirectML (mặc định: CPU + VGA NVIDIA/AMD/Intel + iGPU) hoặc OpenVINO (dotnet build -p:OnnxBackend=OpenVINO) -->
+    <OnnxBackend Condition="'$(OnnxBackend)' == ''">DirectML</OnnxBackend>
+    <DefineConstants Condition="'$(OnnxBackend)' == 'DirectML'">$(DefineConstants);ONNXRUNTIME_DIRECTML</DefineConstants>
+    <DefineConstants Condition="'$(OnnxBackend)' == 'OpenVINO'">$(DefineConstants);ONNXRUNTIME_OPENVINO</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Intel.ML.OnnxRuntime.OpenVino" Version="1.24.1" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.DirectML" Version="1.24.4" Condition="'$(OnnxBackend)' == 'DirectML'" />
+    <PackageReference Include="Intel.ML.OnnxRuntime.OpenVino" Version="1.24.1" Condition="'$(OnnxBackend)' == 'OpenVINO'" />
     <PackageReference Include="Microsoft.Extensions.Configuration" Version="8.0.0" />
     <PackageReference Include="Microsoft.Extensions.Configuration.Binder" Version="8.0.2" />
     <PackageReference Include="Microsoft.Extensions.Configuration.Json" Version="8.0.1" />

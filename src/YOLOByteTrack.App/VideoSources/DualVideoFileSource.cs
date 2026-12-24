@@ -148,14 +148,19 @@ public sealed class DualVideoFileSource : IDisposable
                 _cap2.Set(VideoCaptureProperties.PosFrames, 0);
             }
 
-            bool ok1 = _cap1.Read(cam1Frame) && !cam1Frame.Empty();
-            bool ok2 = _cap2.Read(cam2Frame) && !cam2Frame.Empty();
+            bool ok1 = false, ok2 = false;
+            var f1 = cam1Frame;
+            var f2 = cam2Frame;
+            Parallel.Invoke(
+                () => ok1 = _cap1.Read(f1) && !f1.Empty(),
+                () => ok2 = _cap2.Read(f2) && !f2.Empty());
 
             if (!ok1 || !ok2)
             {
                 // Một trong 2 file chạm cuối: tua cả 2 về frame 0 đồng bộ.
-                _cap1.Set(VideoCaptureProperties.PosFrames, 0);
-                _cap2.Set(VideoCaptureProperties.PosFrames, 0);
+                Parallel.Invoke(
+                    () => _cap1.Set(VideoCaptureProperties.PosFrames, 0),
+                    () => _cap2.Set(VideoCaptureProperties.PosFrames, 0));
 
                 // Cập nhật _frameCursor lên bội số kế tiếp của _totalFrames nếu biết tổng số frame.
                 if (_totalFrames > 0)
@@ -172,8 +177,11 @@ public sealed class DualVideoFileSource : IDisposable
                 cam1Frame = new Mat();
                 cam2Frame = new Mat();
 
-                ok1 = _cap1.Read(cam1Frame) && !cam1Frame.Empty();
-                ok2 = _cap2.Read(cam2Frame) && !cam2Frame.Empty();
+                var rf1 = cam1Frame;
+                var rf2 = cam2Frame;
+                Parallel.Invoke(
+                    () => ok1 = _cap1.Read(rf1) && !rf1.Empty(),
+                    () => ok2 = _cap2.Read(rf2) && !rf2.Empty());
                 if (!ok1 || !ok2)
                 {
                     cam1Frame.Dispose();
@@ -237,55 +245,80 @@ public sealed class DualVideoFileSource : IDisposable
 
                 if (crossesWrap || delta > 60)
                 {
-                    _cap1.Set(VideoCaptureProperties.PosFrames, targetInLoop);
-                    _cap2.Set(VideoCaptureProperties.PosFrames, targetInLoop);
+                    Parallel.Invoke(
+                        () => _cap1.Set(VideoCaptureProperties.PosFrames, targetInLoop),
+                        () => _cap2.Set(VideoCaptureProperties.PosFrames, targetInLoop));
                 }
                 else if (delta > 0)
                 {
-                    bool grabOk = true;
-                    for (long i = 0; i < delta; i++)
-                    {
-                        if (!_cap1.Grab() || !_cap2.Grab())
+                    bool g1 = true, g2 = true;
+                    Parallel.Invoke(
+                        () =>
                         {
-                            grabOk = false;
-                            break;
-                        }
-                    }
+                            for (long i = 0; i < delta; i++)
+                            {
+                                if (!_cap1.Grab()) { g1 = false; break; }
+                            }
+                        },
+                        () =>
+                        {
+                            for (long i = 0; i < delta; i++)
+                            {
+                                if (!_cap2.Grab()) { g2 = false; break; }
+                            }
+                        });
 
-                    if (!grabOk)
+                    if (!g1 || !g2)
                     {
-                        _cap1.Set(VideoCaptureProperties.PosFrames, targetInLoop);
-                        _cap2.Set(VideoCaptureProperties.PosFrames, targetInLoop);
+                        Parallel.Invoke(
+                            () => _cap1.Set(VideoCaptureProperties.PosFrames, targetInLoop),
+                            () => _cap2.Set(VideoCaptureProperties.PosFrames, targetInLoop));
                     }
                 }
             }
             else if (delta > 0)
             {
-                for (long i = 0; i < delta; i++)
-                {
-                    if (!_cap1.Grab() || !_cap2.Grab())
+                Parallel.Invoke(
+                    () =>
                     {
-                        break;
-                    }
-                }
+                        for (long i = 0; i < delta; i++)
+                        {
+                            if (!_cap1.Grab()) break;
+                        }
+                    },
+                    () =>
+                    {
+                        for (long i = 0; i < delta; i++)
+                        {
+                            if (!_cap2.Grab()) break;
+                        }
+                    });
             }
 
-            bool ok1 = _cap1.Read(cam1Frame) && !cam1Frame.Empty();
-            bool ok2 = _cap2.Read(cam2Frame) && !cam2Frame.Empty();
+            bool ok1 = false, ok2 = false;
+            var f1 = cam1Frame;
+            var f2 = cam2Frame;
+            Parallel.Invoke(
+                () => ok1 = _cap1.Read(f1) && !f1.Empty(),
+                () => ok2 = _cap2.Read(f2) && !f2.Empty());
 
             if (!ok1 || !ok2)
             {
                 long fallbackPos = _totalFrames > 0 ? targetFrameIndex % _totalFrames : 0;
-                _cap1.Set(VideoCaptureProperties.PosFrames, fallbackPos);
-                _cap2.Set(VideoCaptureProperties.PosFrames, fallbackPos);
+                Parallel.Invoke(
+                    () => _cap1.Set(VideoCaptureProperties.PosFrames, fallbackPos),
+                    () => _cap2.Set(VideoCaptureProperties.PosFrames, fallbackPos));
 
                 cam1Frame.Dispose();
                 cam2Frame.Dispose();
                 cam1Frame = new Mat();
                 cam2Frame = new Mat();
 
-                ok1 = _cap1.Read(cam1Frame) && !cam1Frame.Empty();
-                ok2 = _cap2.Read(cam2Frame) && !cam2Frame.Empty();
+                var rf1 = cam1Frame;
+                var rf2 = cam2Frame;
+                Parallel.Invoke(
+                    () => ok1 = _cap1.Read(rf1) && !rf1.Empty(),
+                    () => ok2 = _cap2.Read(rf2) && !rf2.Empty());
                 if (!ok1 || !ok2)
                 {
                     cam1Frame.Dispose();
@@ -343,11 +376,20 @@ public sealed class DualVideoFileSource : IDisposable
 
             for (int depth = 0; depth < 8 && dir is not null; depth++, dir = dir.Parent)
             {
-                var c1 = Path.Combine(dir.FullName, "data", "paint_conveyor_cam1.mp4");
-                var c2 = Path.Combine(dir.FullName, "data", "paint_conveyor_cam2.mp4");
-                if (File.Exists(c1) && File.Exists(c2))
+                // Ưu tiên cặp video "real" (render siêu thực, khớp model ultra), rồi mới tới bản cũ.
+                string[][] pairs =
+                [
+                    ["paint_conveyor_real_cam1.mp4", "paint_conveyor_real_cam2.mp4"],
+                    ["paint_conveyor_cam1.mp4", "paint_conveyor_cam2.mp4"],
+                ];
+                foreach (var pair in pairs)
                 {
-                    return (c1, c2);
+                    var c1 = Path.Combine(dir.FullName, "data", pair[0]);
+                    var c2 = Path.Combine(dir.FullName, "data", pair[1]);
+                    if (File.Exists(c1) && File.Exists(c2))
+                    {
+                        return (c1, c2);
+                    }
                 }
             }
         }

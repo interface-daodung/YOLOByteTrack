@@ -19,6 +19,14 @@ public sealed class RenderOptions
     public IReadOnlyList<DetectionResult>? FilteredDetections { get; init; }
 }
 
+/// <summary>Bản sao bất biến của thông tin track dùng để vẽ trên luồng render nền.</summary>
+public readonly record struct TrackRenderSnapshot(
+    int TrackId,
+    string ClassName,
+    float Confidence,
+    Rect2f BoundingBox,
+    Point2f Center);
+
 /// <summary>
 /// Vẽ Bounding Box, Track ID, vạch đếm, vệt di chuyển (tâm sản phẩm qua các frame)
 /// và thông số FPS/tổng số sản phẩm lên khung hình.
@@ -50,7 +58,29 @@ public static class FrameRenderer
         TrailSettings? trailSettings = null,
         RenderOptions? options = null)
     {
+        var trackSnapshots = new TrackRenderSnapshot[tracks.Count];
+        for (int i = 0; i < tracks.Count; i++)
+        {
+            var t = tracks[i];
+            trackSnapshots[i] = new TrackRenderSnapshot(t.TrackId, t.ClassName, t.Confidence, t.BoundingBox, t.Center);
+        }
+
+        IReadOnlyList<TrackTrail> trailList = trails?.Snapshot() ?? [];
+        DrawSnapshots(frame, trackSnapshots, counter.TotalCount, counterSettings, fps, trailList, trailSettings, options);
+    }
+
+    public static void DrawSnapshots(
+        Mat frame,
+        IReadOnlyList<TrackRenderSnapshot> tracks,
+        int totalCount,
+        CounterSettings counterSettings,
+        double fps,
+        IReadOnlyList<TrackTrail>? trailList = null,
+        TrailSettings? trailSettings = null,
+        RenderOptions? options = null)
+    {
         options ??= new RenderOptions();
+        trailList ??= [];
 
         // Vẽ vạch đếm ảo
         if (options.ShowLine)
@@ -69,7 +99,6 @@ public static class FrameRenderer
         }
 
         // Vẽ vệt di chuyển (tail) từ tâm các lần detect, trước khi vẽ box để box nằm đè lên trên.
-        IReadOnlyList<TrackTrail> trailList = trails?.Snapshot() ?? [];
         bool trailEnabled = trailSettings?.Enabled ?? true;
         if (trailEnabled)
         {
@@ -125,7 +154,7 @@ public static class FrameRenderer
             Cv2.Rectangle(frame, new Rect(10, 10, 270, 70), new Scalar(0, 0, 0), -1);
             Cv2.PutText(
                 frame,
-                $"Total Count: {counter.TotalCount}",
+                $"Total Count: {totalCount}",
                 new Point(20, 40),
                 HersheyFonts.HersheySimplex,
                 0.85,

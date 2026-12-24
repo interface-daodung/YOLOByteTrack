@@ -41,8 +41,14 @@ public sealed class ModelSettings
     public bool UseGpu { get; set; } = false;
 
     /// <summary>
+    /// Thiết bị suy luận chọn từ appsettings.json hoặc biến môi trường Model__Device:
+    /// "cpu", "vga", "igpu", "auto" hoặc rỗng (tự suy ra từ UseGpu / OpenVinoDevice).
+    /// </summary>
+    public string Device { get; set; } = string.Empty;
+
+    /// <summary>
     /// Thiết bị cho OpenVINO Execution Provider: "CPU", "GPU", "AUTO", ... (rỗng = tắt).
-    /// Máy có Intel iGPU nên "GPU" dùng Intel UHD Graphics thay vì CPU.
+    /// Chỉ áp dụng khi build với -p:OnnxBackend=OpenVINO.
     /// </summary>
     public string OpenVinoDevice { get; set; } = string.Empty;
     public string[] ClassNames { get; set; } =
@@ -83,6 +89,7 @@ public sealed class ModelSettings
         ConfidenceThreshold = ConfidenceThreshold,
         IouThreshold = IouThreshold,
         UseGpu = UseGpu,
+        Device = Device,
         OpenVinoDevice = OpenVinoDevice,
         ClassNames = ClassNames,
         MinAspectRatio = MinAspectRatio,

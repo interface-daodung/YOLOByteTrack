@@ -30,7 +30,9 @@ public sealed record BenchmarkRecord(
     Dictionary<string, int>? Cam1ByClass = null,
     Dictionary<string, int>? Cam2ByClass = null,
     Dictionary<string, int>? FusionByClass = null,
-    Dictionary<string, int>? GroundTruthByClass = null);
+    Dictionary<string, int>? GroundTruthByClass = null,
+    string Device = "",
+    string Provider = "");
 
 /// <summary>
 /// Lưu và đọc lịch sử điểm benchmark (FPS, độ trễ, tỷ lệ skip frame, số đếm từng lớp,
@@ -101,7 +103,7 @@ public sealed class BenchmarkStore
     {
         var records = LoadAll();
         var sb = new StringBuilder();
-        sb.AppendLine("Timestamp,RunId,Status,Mode,RealTimePacing,ModelId,ModelName,DurationSec,Fps,AvgInferMs,ProcessedFrames,SkippedFrames,SkipPct,Cam1Count,Cam2Count,FusionCount,GroundTruth,AccuracyPct,PerClassAccuracyPct,TotalTrackIds,TotalDetections,Notes,FusionByClassJson,GroundTruthByClassJson");
+        sb.AppendLine("Timestamp,RunId,Status,Mode,RealTimePacing,Device,Provider,ModelId,ModelName,DurationSec,Fps,AvgInferMs,ProcessedFrames,SkippedFrames,SkipPct,Cam1Count,Cam2Count,FusionCount,GroundTruth,AccuracyPct,PerClassAccuracyPct,TotalTrackIds,TotalDetections,Notes,FusionByClassJson,GroundTruthByClassJson");
 
         foreach (var r in records)
         {
@@ -110,6 +112,8 @@ public sealed class BenchmarkStore
             sb.Append(Csv(r.Status)).Append(',');
             sb.Append(Csv(r.Mode)).Append(',');
             sb.Append(r.RealTimePacing ? "true" : "false").Append(',');
+            sb.Append(Csv(r.Device)).Append(',');
+            sb.Append(Csv(r.Provider)).Append(',');
             sb.Append(Csv(r.ModelId)).Append(',');
             sb.Append(Csv(r.ModelName)).Append(',');
             sb.Append(r.DurationSec.ToString("F2", CultureInfo.InvariantCulture)).Append(',');

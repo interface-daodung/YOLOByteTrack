@@ -6,10 +6,20 @@ namespace YOLOByteTrack.App.Detection;
 /// <summary>Kết quả đổi model ONNX từ dashboard.</summary>
 public sealed record DetectorSwitchResult(bool Ok, string? Error = null, string? ModelName = null, string? ModelId = null);
 
+/// <summary>Kết quả đổi thiết bị suy luận (CPU / VGA / iGPU) từ dashboard.</summary>
+public sealed record DeviceSwitchResult(
+    bool Ok,
+    string? Error = null,
+    string? DeviceId = null,
+    string? DeviceKind = null,
+    string? DeviceName = null,
+    string? Provider = null,
+    bool FellBackToCpu = false);
+
 /// <summary>
-/// Bọc detector hiện tại và cho phép đổi model ONNX ngay lúc đang chạy (chọn từ dashboard).
-/// Model mới được nạp thử trước; chỉ khi nạp thành công mới hoán đổi, nếu lỗi thì
-/// model cũ tiếp tục chạy bình thường.
+/// Bọc detector hiện tại và cho phép đổi model ONNX hoặc thiết bị suy luận (CPU / VGA / iGPU)
+/// ngay lúc đang chạy (chọn từ dashboard). Model/session mới được nạp thử trước; chỉ khi nạp
+/// thành công mới hoán đổi, nếu lỗi thì session cũ tiếp tục chạy bình thường.
 /// </summary>
 public sealed class SwitchableDetector : IDisposable
 {
@@ -18,12 +28,14 @@ public sealed class SwitchableDetector : IDisposable
     private readonly ModelSettings _settings;
     private YoloOnnxDetector _current;
     private ModelCatalogEntry _entry;
+    private ComputeDeviceInfo? _device;
 
-    public SwitchableDetector(ModelSettings settings, ModelCatalogEntry entry)
+    public SwitchableDetector(ModelSettings settings, ModelCatalogEntry entry, ComputeDeviceInfo? device = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
         _entry = entry ?? throw new ArgumentNullException(nameof(entry));
-        _current = new YoloOnnxDetector(ModelCatalog.ToSettings(settings, entry));
+        _device = device;
+        _current = new YoloOnnxDetector(ModelCatalog.ToSettings(settings, entry), device);
     }
 
     /// <summary>Model đang chạy (id, tên, mô tả...).</summary>
@@ -34,6 +46,54 @@ public sealed class SwitchableDetector : IDisposable
             lock (_gate)
             {
                 return _entry;
+            }
+        }
+    }
+
+    /// <summary>Id thiết bị thực tế đang chạy (vd "cpu", "vga", "igpu").</summary>
+    public string ActiveDeviceId
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _current.ActiveDeviceId;
+            }
+        }
+    }
+
+    /// <summary>Loại thiết bị thực tế đang chạy ("cpu", "vga", "igpu").</summary>
+    public string ActiveDeviceKind
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _current.ActiveDeviceKind;
+            }
+        }
+    }
+
+    /// <summary>Tên phần cứng thực tế đang chạy.</summary>
+    public string ActiveDeviceName
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _current.ActiveDeviceName;
+            }
+        }
+    }
+
+    /// <summary>Execution Provider thực tế đang chạy.</summary>
+    public string ActiveProvider
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _current.ActiveProvider;
             }
         }
     }
@@ -121,8 +181,7 @@ public sealed class SwitchableDetector : IDisposable
     }
 
     /// <summary>
-    /// Nạp model mới rồi thay thế model đang chạy. Nạp ngoài khóa để vòng lặp đọc
-    /// vẫn chạy với model cũ trong lúc chờ; chỉ khóa lúc hoán đổi.
+    /// Nạp model mới trên thiết bị hiện tại rồi thay thế model đang chạy.
     /// </summary>
     public async Task<DetectorSwitchResult> SwitchAsync(ModelCatalogEntry entry)
     {
@@ -131,11 +190,17 @@ public sealed class SwitchableDetector : IDisposable
         await _switchLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            ComputeDeviceInfo? activeDevice;
+            lock (_gate)
+            {
+                activeDevice = _device;
+            }
+
             YoloOnnxDetector candidate;
             try
             {
                 var candidateSettings = ModelCatalog.ToSettings(_settings, entry);
-                candidate = await Task.Run(() => new YoloOnnxDetector(candidateSettings)).ConfigureAwait(false);
+                candidate = await Task.Run(() => new YoloOnnxDetector(candidateSettings, activeDevice)).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -150,7 +215,6 @@ public sealed class SwitchableDetector : IDisposable
                 _entry = entry;
             }
 
-            // Chỉ đóng model cũ sau khi đã hoán đổi xong; lúc này không còn ai dùng nó.
             try
             {
                 old.Dispose();
@@ -161,6 +225,77 @@ public sealed class SwitchableDetector : IDisposable
             }
 
             return new DetectorSwitchResult(true, null, entry.Name, entry.Id);
+        }
+        finally
+        {
+            _switchLock.Release();
+        }
+    }
+
+    /// <summary>
+    /// Nạp lại model hiện tại trên thiết bị mới (CPU / VGA / iGPU) và hoán đổi mượt mà.
+    /// </summary>
+    public async Task<DeviceSwitchResult> SwitchDeviceAsync(ComputeDeviceInfo targetDevice)
+    {
+        ArgumentNullException.ThrowIfNull(targetDevice);
+
+        if (!targetDevice.Available)
+        {
+            return new DeviceSwitchResult(false,
+                string.IsNullOrWhiteSpace(targetDevice.UnavailableReason)
+                    ? $"Thiết bị '{targetDevice.Label}' không khả dụng trên máy này."
+                    : targetDevice.UnavailableReason);
+        }
+
+        await _switchLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            ModelCatalogEntry currentEntry;
+            lock (_gate)
+            {
+                currentEntry = _entry;
+            }
+
+            YoloOnnxDetector candidate;
+            try
+            {
+                var candidateSettings = ModelCatalog.ToSettings(_settings, currentEntry);
+                candidate = await Task.Run(() => new YoloOnnxDetector(candidateSettings, targetDevice)).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                return new DeviceSwitchResult(false, $"Không khởi tạo được '{targetDevice.Label} · {targetDevice.Name}': {ex.Message}");
+            }
+
+            bool fellBack = !string.Equals(candidate.ActiveDeviceId, targetDevice.Id, StringComparison.OrdinalIgnoreCase);
+
+            YoloOnnxDetector old;
+            lock (_gate)
+            {
+                old = _current;
+                _current = candidate;
+                _device = fellBack ? null : targetDevice;
+            }
+
+            try
+            {
+                old.Dispose();
+            }
+            catch
+            {
+                // Bỏ qua lỗi khi đóng session cũ.
+            }
+
+            return new DeviceSwitchResult(
+                Ok: true,
+                Error: fellBack
+                    ? $"Không chạy được trên {targetDevice.Label} ({targetDevice.Name}), đã tự động chuyển về {candidate.ActiveProvider}."
+                    : null,
+                DeviceId: candidate.ActiveDeviceId,
+                DeviceKind: candidate.ActiveDeviceKind,
+                DeviceName: candidate.ActiveDeviceName,
+                Provider: candidate.ActiveProvider,
+                FellBackToCpu: fellBack);
         }
         finally
         {

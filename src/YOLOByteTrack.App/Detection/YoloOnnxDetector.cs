@@ -35,15 +35,24 @@ public sealed class YoloOnnxDetector : IDisposable
     private readonly float _maxAreaRatio;
     private readonly float _containmentRatio;
     private readonly float _containmentMinGrowth;
+    private readonly string _activeDeviceId;
+    private readonly string _activeDeviceKind;
+    private readonly string _activeDeviceName;
+    private readonly string _activeProvider;
 
-    // Bộ đệm tái sử dụng để tránh cấp phát ~2 MB/frame (GC pressure lớn trên CPU công nghiệp khi chạy 2 cam).
+    // Bộ đệm tái sử dụng để tránh cấp phát ~2 MB/frame (GC pressure lớn trên CPU/VGA/iGPU khi chạy 2 cam).
     private readonly DenseTensor<float> _inputTensor;
+    private readonly DenseTensor<long>? _origTargetSizesTensor;
+    private readonly DenseTensor<float>? _scaleFactorTensor;
     private readonly NamedOnnxValue[] _singleInputValues;
+    private readonly NamedOnnxValue[] _dfineInputValues;
+    private readonly NamedOnnxValue[] _picoDetInputValues;
     private readonly Mat _resizedMat = new();
     private readonly Mat _paddedMat;
     private readonly Mat _rgbMat = new();
+    private (int W, int H, int PadX, int PadY) _lastPadKey = (-1, -1, -1, -1);
 
-    public YoloOnnxDetector(ModelSettings settings)
+    public YoloOnnxDetector(ModelSettings settings, ComputeDeviceInfo? targetDevice = null)
     {
         var modelPath = Path.GetFullPath(settings.OnnxPath);
         if (!File.Exists(modelPath))
@@ -53,39 +62,8 @@ public sealed class YoloOnnxDetector : IDisposable
                 modelPath);
         }
 
-        var sessionOptions = new SessionOptions();
-        bool openVino = !string.IsNullOrWhiteSpace(settings.OpenVinoDevice);
-        if (openVino)
-        {
-            // OpenVINO EP chạy trên CPU hoặc Intel iGPU; op nào OpenVINO không hỗ trợ
-            // sẽ tự động rơi về CPU EP (mặc định vẫn được bật).
-            try
-            {
-                sessionOptions.AppendExecutionProvider_OpenVINO(settings.OpenVinoDevice.Trim());
-                Console.WriteLine($"[INFO] ONNX Runtime: OpenVINO EP ({settings.OpenVinoDevice.Trim()})");
-            }
-            catch (Exception ex)
-            {
-                openVino = false;
-                Console.Error.WriteLine($"[WARN] Không bật được OpenVINO EP ({settings.OpenVinoDevice}): {ex.Message} - dùng CPU.");
-            }
-        }
-        else if (settings.UseGpu)
-        {
-            sessionOptions.AppendExecutionProvider_CUDA(0);
-        }
-
-        try
-        {
-            _session = new InferenceSession(modelPath, sessionOptions);
-        }
-        catch (Exception) when (openVino)
-        {
-            // Provider OpenVINO lỗi lúc tạo session (vd thiếu driver iGPU hoặc CPU dòng -F không có iGPU): chạy tiếp bằng CPU.
-            Console.Error.WriteLine($"[WARN] Tạo session với OpenVINO ({settings.OpenVinoDevice}) thất bại - chuyển sang CPU. Gợi ý: đặt OpenVinoDevice='CPU' để chạy nhanh hơn.");
-            using var cpuOptions = new SessionOptions();
-            _session = new InferenceSession(modelPath, cpuOptions);
-        }
+        (_session, _activeDeviceId, _activeDeviceKind, _activeDeviceName, _activeProvider) =
+            CreateSession(modelPath, settings, targetDevice);
         _inputName = _session.InputMetadata.Keys.FirstOrDefault(k =>
                 !k.Equals("scale_factor", StringComparison.OrdinalIgnoreCase)
                 && !k.Equals("orig_target_sizes", StringComparison.OrdinalIgnoreCase))
@@ -110,8 +88,170 @@ public sealed class YoloOnnxDetector : IDisposable
         _containmentMinGrowth = settings.ContainmentMinGrowth;
         _inputTensor = new DenseTensor<float>([1, 3, _inputSize, _inputSize]);
         _singleInputValues = [NamedOnnxValue.CreateFromTensor(_inputName, _inputTensor)];
+        if (_origTargetSizesInputName is not null)
+        {
+            _origTargetSizesTensor = new DenseTensor<long>([1, 2]);
+            _dfineInputValues =
+            [
+                NamedOnnxValue.CreateFromTensor(_inputName, _inputTensor),
+                NamedOnnxValue.CreateFromTensor(_origTargetSizesInputName, _origTargetSizesTensor),
+            ];
+        }
+        else
+        {
+            _dfineInputValues = _singleInputValues;
+        }
+
+        if (_scaleFactorInputName is not null)
+        {
+            _scaleFactorTensor = new DenseTensor<float>([1, 2]);
+            _picoDetInputValues =
+            [
+                NamedOnnxValue.CreateFromTensor(_inputName, _inputTensor),
+                NamedOnnxValue.CreateFromTensor(_scaleFactorInputName, _scaleFactorTensor),
+            ];
+        }
+        else
+        {
+            _picoDetInputValues = _singleInputValues;
+        }
+
         _paddedMat = new Mat(_inputSize, _inputSize, MatType.CV_8UC3, new Scalar(114, 114, 114));
     }
+
+    private static (InferenceSession Session, string DeviceId, string DeviceKind, string DeviceName, string Provider)
+        CreateSession(string modelPath, ModelSettings settings, ComputeDeviceInfo? targetDevice)
+    {
+        var requestedKind = targetDevice?.Kind
+            ?? (settings.UseGpu
+                ? ComputeDeviceCatalog.VgaId
+                : string.Equals(settings.OpenVinoDevice?.Trim(), "GPU", StringComparison.OrdinalIgnoreCase)
+                    ? ComputeDeviceCatalog.IgpuId
+                    : ComputeDeviceCatalog.CpuId);
+        var requestedId = targetDevice?.Id ?? requestedKind;
+        var cpuName = ComputeDeviceCatalog.GetCpuName();
+        var requestedName = targetDevice?.Name ?? cpuName;
+
+#if ONNXRUNTIME_DIRECTML
+        bool wantDml = requestedKind is ComputeDeviceCatalog.VgaId or ComputeDeviceCatalog.IgpuId
+            && (targetDevice is null || (targetDevice.Available && targetDevice.AdapterIndex >= 0));
+        if (wantDml)
+        {
+            int adapterIndex = targetDevice?.AdapterIndex ?? 0;
+            try
+            {
+                using var dmlOptions = new SessionOptions
+                {
+                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                    ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+                    EnableMemoryPattern = false,
+                };
+                dmlOptions.AppendExecutionProvider_DML(adapterIndex);
+                var dmlSession = new InferenceSession(modelPath, dmlOptions);
+                var providerLabel = $"DirectML (DXGI #{adapterIndex})";
+                Console.WriteLine($"[INFO] ONNX Runtime: {providerLabel} · {requestedName}");
+                return (dmlSession, requestedId, requestedKind, requestedName, providerLabel);
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[WARN] Không bật được DirectML trên '{requestedName}' (DXGI #{adapterIndex}): {ex.Message} - chuyển sang CPU.");
+            }
+        }
+
+        int cpuThreads = ComputeOptimalCpuThreads();
+        using var cpuOptions = new SessionOptions
+        {
+            GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+            ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+            IntraOpNumThreads = cpuThreads,
+            InterOpNumThreads = 1,
+            EnableCpuMemArena = true,
+            EnableMemoryPattern = true,
+        };
+        var cpuSession = new InferenceSession(modelPath, cpuOptions);
+        Console.WriteLine($"[INFO] ONNX Runtime: ORT CPU ({cpuThreads}/{Environment.ProcessorCount} luồng) · {cpuName}");
+        return (cpuSession, ComputeDeviceCatalog.CpuId, ComputeDeviceCatalog.CpuId, cpuName, "ORT CPU");
+#elif ONNXRUNTIME_OPENVINO
+        string? ovDevice = null;
+        if (targetDevice is not null)
+        {
+            ovDevice = requestedKind switch
+            {
+                ComputeDeviceCatalog.CpuId => "CPU",
+                ComputeDeviceCatalog.IgpuId or ComputeDeviceCatalog.VgaId when targetDevice.Available => "GPU",
+                _ => "CPU",
+            };
+        }
+        else if (!string.IsNullOrWhiteSpace(settings.OpenVinoDevice))
+        {
+            ovDevice = settings.OpenVinoDevice.Trim();
+        }
+        else if (settings.UseGpu)
+        {
+            ovDevice = "GPU";
+        }
+
+        if (!string.IsNullOrWhiteSpace(ovDevice))
+        {
+            bool usingOv = false;
+            var ovOptions = new SessionOptions();
+            try
+            {
+                ovOptions.AppendExecutionProvider_OpenVINO(ovDevice);
+                usingOv = true;
+                var ovSession = new InferenceSession(modelPath, ovOptions);
+                var providerLabel = $"OpenVINO ({ovDevice})";
+                var actualId = string.Equals(ovDevice, "CPU", StringComparison.OrdinalIgnoreCase)
+                    ? ComputeDeviceCatalog.CpuId
+                    : requestedId;
+                var actualKind = actualId == ComputeDeviceCatalog.CpuId ? ComputeDeviceCatalog.CpuId : requestedKind;
+                var actualName = actualId == ComputeDeviceCatalog.CpuId ? cpuName : requestedName;
+                Console.WriteLine($"[INFO] ONNX Runtime: {providerLabel} · {actualName}");
+                return (ovSession, actualId, actualKind, actualName, providerLabel);
+            }
+            catch (Exception ex)
+            {
+                ovOptions.Dispose();
+                Console.Error.WriteLine(usingOv
+                    ? $"[WARN] Tạo session với OpenVINO ({ovDevice}) thất bại: {ex.Message} - chuyển sang CPU."
+                    : $"[WARN] Không bật được OpenVINO EP ({ovDevice}): {ex.Message} - dùng CPU.");
+            }
+        }
+
+        using var fallbackCpuOptions = new SessionOptions();
+        var fallbackSession = new InferenceSession(modelPath, fallbackCpuOptions);
+        Console.WriteLine($"[INFO] ONNX Runtime: ORT CPU · {cpuName}");
+        return (fallbackSession, ComputeDeviceCatalog.CpuId, ComputeDeviceCatalog.CpuId, cpuName, "ORT CPU");
+#else
+        using var plainCpuOptions = new SessionOptions();
+        var plainSession = new InferenceSession(modelPath, plainCpuOptions);
+        Console.WriteLine($"[INFO] ONNX Runtime: ORT CPU · {cpuName}");
+        return (plainSession, ComputeDeviceCatalog.CpuId, ComputeDeviceCatalog.CpuId, cpuName, "ORT CPU");
+#endif
+    }
+
+    /// <summary>
+    /// Số luồng nội bộ tối ưu cho ORT CPU: chừa lại ~1/3 luồng HyperThreading để tránh tranh chấp
+    /// với luồng decode video, render MJPEG và Kestrel (đo thực tế trên i5-12400F: 8T nhanh hơn 12T ~20%).
+    /// </summary>
+    public static int ComputeOptimalCpuThreads(int? logicalCores = null)
+    {
+        int cores = Math.Max(1, logicalCores ?? Environment.ProcessorCount);
+        if (cores <= 4) return cores;
+        return Math.Clamp((int)Math.Round(cores * 0.67), 2, Math.Max(2, cores - 1));
+    }
+
+    /// <summary>Id thiết bị thực tế đang chạy inference (có thể là "cpu" nếu GPU fallback).</summary>
+    public string ActiveDeviceId => _activeDeviceId;
+
+    /// <summary>Loại thiết bị thực tế: "cpu", "vga" hoặc "igpu".</summary>
+    public string ActiveDeviceKind => _activeDeviceKind;
+
+    /// <summary>Tên phần cứng đang chạy inference.</summary>
+    public string ActiveDeviceName => _activeDeviceName;
+
+    /// <summary>Tên Execution Provider thực tế (vd "DirectML (DXGI #0)", "ORT CPU", "OpenVINO (CPU)").</summary>
+    public string ActiveProvider => _activeProvider;
 
     /// <summary>Kích thước cạnh vuông mà model ONNX mong đợi (px).</summary>
     public int InputSize => _inputSize;
@@ -238,41 +378,18 @@ public sealed class YoloOnnxDetector : IDisposable
     /// </summary>
     private List<DetectionResult> DetectDFine(Mat frame)
     {
-        using var resized = new Mat();
-        Cv2.Resize(frame, resized, new Size(_inputSize, _inputSize), 0, 0, InterpolationFlags.Linear);
-        using var rgb = new Mat();
-        Cv2.CvtColor(resized, rgb, ColorConversionCodes.BGR2RGB);
+        Cv2.Resize(frame, _resizedMat, new Size(_inputSize, _inputSize), 0, 0, InterpolationFlags.Linear);
+        Cv2.CvtColor(_resizedMat, _rgbMat, ColorConversionCodes.BGR2RGB);
 
-        var imageTensor = new DenseTensor<float>([1, 3, _inputSize, _inputSize]);
-        int channelLength = _inputSize * _inputSize;
-        unsafe
+        CopyRgbToTensor(_rgbMat, normalize01: true, imageNetNorm: false);
+
+        if (_origTargetSizesTensor is not null)
         {
-            byte* ptr = (byte*)rgb.DataPointer;
-            for (int y = 0; y < _inputSize; y++)
-            {
-                int rowOffset = y * _inputSize;
-                for (int x = 0; x < _inputSize; x++)
-                {
-                    int pixelIdx = (rowOffset + x) * 3;
-                    int tensorIdx = rowOffset + x;
-                    imageTensor.Buffer.Span[tensorIdx] = ptr[pixelIdx] / 255f;
-                    imageTensor.Buffer.Span[channelLength + tensorIdx] = ptr[pixelIdx + 1] / 255f;
-                    imageTensor.Buffer.Span[2 * channelLength + tensorIdx] = ptr[pixelIdx + 2] / 255f;
-                }
-            }
+            _origTargetSizesTensor[0, 0] = frame.Width;
+            _origTargetSizesTensor[0, 1] = frame.Height;
         }
 
-        var sizeTensor = new DenseTensor<long>([1, 2]);
-        sizeTensor[0, 0] = frame.Width;
-        sizeTensor[0, 1] = frame.Height;
-
-        var inputs = new List<NamedOnnxValue>
-        {
-            NamedOnnxValue.CreateFromTensor(_inputName, imageTensor),
-            NamedOnnxValue.CreateFromTensor(_origTargetSizesInputName!, sizeTensor),
-        };
-
-        using var results = _session.Run(inputs);
+        using var results = _session.Run(_dfineInputValues);
         var labelsRes = results.First(r => r.Name.Equals("labels", StringComparison.OrdinalIgnoreCase)).AsTensor<long>();
         var boxesRes = results.First(r => r.Name.Equals("boxes", StringComparison.OrdinalIgnoreCase)).AsTensor<float>();
         var scoresRes = results.First(r => r.Name.Equals("scores", StringComparison.OrdinalIgnoreCase)).AsTensor<float>();
@@ -311,36 +428,12 @@ public sealed class YoloOnnxDetector : IDisposable
     /// </summary>
     private List<DetectionResult> DetectRfDetr(Mat frame)
     {
-        using var resized = new Mat();
-        Cv2.Resize(frame, resized, new Size(_inputSize, _inputSize), 0, 0, InterpolationFlags.Linear);
-        using var rgb = new Mat();
-        Cv2.CvtColor(resized, rgb, ColorConversionCodes.BGR2RGB);
+        Cv2.Resize(frame, _resizedMat, new Size(_inputSize, _inputSize), 0, 0, InterpolationFlags.Linear);
+        Cv2.CvtColor(_resizedMat, _rgbMat, ColorConversionCodes.BGR2RGB);
 
-        var imageTensor = new DenseTensor<float>([1, 3, _inputSize, _inputSize]);
-        int channelLength = _inputSize * _inputSize;
-        unsafe
-        {
-            byte* ptr = (byte*)rgb.DataPointer;
-            for (int y = 0; y < _inputSize; y++)
-            {
-                int rowOffset = y * _inputSize;
-                for (int x = 0; x < _inputSize; x++)
-                {
-                    int pixelIdx = (rowOffset + x) * 3;
-                    int tensorIdx = rowOffset + x;
-                    imageTensor.Buffer.Span[tensorIdx] = (ptr[pixelIdx] / 255f - 0.485f) / 0.229f;
-                    imageTensor.Buffer.Span[channelLength + tensorIdx] = (ptr[pixelIdx + 1] / 255f - 0.456f) / 0.224f;
-                    imageTensor.Buffer.Span[2 * channelLength + tensorIdx] = (ptr[pixelIdx + 2] / 255f - 0.406f) / 0.225f;
-                }
-            }
-        }
+        CopyRgbToTensor(_rgbMat, normalize01: true, imageNetNorm: true);
 
-        var inputs = new List<NamedOnnxValue>
-        {
-            NamedOnnxValue.CreateFromTensor(_inputName, imageTensor),
-        };
-
-        using var results = _session.Run(inputs);
+        using var results = _session.Run(_singleInputValues);
         var detsRes = results.First(r => r.Name.Equals("dets", StringComparison.OrdinalIgnoreCase)).AsTensor<float>();
         var logitsRes = results.First(r => r.Name.Equals("labels", StringComparison.OrdinalIgnoreCase)).AsTensor<float>();
 
@@ -394,43 +487,18 @@ public sealed class YoloOnnxDetector : IDisposable
     /// </summary>
     private List<DetectionResult> DetectPicoDet(Mat frame)
     {
-        using var resized = new Mat();
-        Cv2.Resize(frame, resized, new Size(_inputSize, _inputSize), 0, 0, InterpolationFlags.Cubic);
-        using var rgb = new Mat();
-        Cv2.CvtColor(resized, rgb, ColorConversionCodes.BGR2RGB);
+        Cv2.Resize(frame, _resizedMat, new Size(_inputSize, _inputSize), 0, 0, InterpolationFlags.Cubic);
+        Cv2.CvtColor(_resizedMat, _rgbMat, ColorConversionCodes.BGR2RGB);
 
-        var imageTensor = new DenseTensor<float>([1, 3, _inputSize, _inputSize]);
-        int channelLength = _inputSize * _inputSize;
-        unsafe
+        CopyRgbToTensor(_rgbMat, normalize01: false, imageNetNorm: false);
+
+        if (_scaleFactorTensor is not null)
         {
-            byte* ptr = (byte*)rgb.DataPointer;
-            for (int y = 0; y < _inputSize; y++)
-            {
-                int rowOffset = y * _inputSize;
-                for (int x = 0; x < _inputSize; x++)
-                {
-                    int pixelIdx = (rowOffset + x) * 3;
-                    int tensorIdx = rowOffset + x;
-                    imageTensor.Buffer.Span[tensorIdx] = ptr[pixelIdx];
-                    imageTensor.Buffer.Span[channelLength + tensorIdx] = ptr[pixelIdx + 1];
-                    imageTensor.Buffer.Span[2 * channelLength + tensorIdx] = ptr[pixelIdx + 2];
-                }
-            }
+            _scaleFactorTensor[0, 0] = (float)_inputSize / Math.Max(1, frame.Height);
+            _scaleFactorTensor[0, 1] = (float)_inputSize / Math.Max(1, frame.Width);
         }
 
-        var inputs = new List<NamedOnnxValue>
-        {
-            NamedOnnxValue.CreateFromTensor(_inputName, imageTensor),
-        };
-        if (_scaleFactorInputName is not null)
-        {
-            var scaleTensor = new DenseTensor<float>([1, 2]);
-            scaleTensor[0, 0] = (float)_inputSize / Math.Max(1, frame.Height);
-            scaleTensor[0, 1] = (float)_inputSize / Math.Max(1, frame.Width);
-            inputs.Add(NamedOnnxValue.CreateFromTensor(_scaleFactorInputName, scaleTensor));
-        }
-
-        using var results = _session.Run(inputs);
+        using var results = _session.Run(_picoDetInputValues);
         var output = results[0].AsTensor<float>();
         var dims = output.Dimensions;
         if (dims.Length < 2 || dims[0] == 0 || dims[1] < 6)
@@ -469,6 +537,80 @@ public sealed class YoloOnnxDetector : IDisposable
         return FinalizeDetections(boxes, scores, classIds, frame.Width, frame.Height);
     }
 
+    private void CopyRgbToTensor(Mat rgb, bool normalize01, bool imageNetNorm)
+    {
+        int channelLength = _inputSize * _inputSize;
+        int step = (int)rgb.Step();
+        unsafe
+        {
+            byte* basePtr = (byte*)rgb.DataPointer;
+            fixed (float* dstBase = _inputTensor.Buffer.Span)
+            {
+                float* ch0 = dstBase;
+                float* ch1 = dstBase + channelLength;
+                float* ch2 = dstBase + 2 * channelLength;
+
+                if (imageNetNorm)
+                {
+                    const float inv255 = 1f / 255f;
+                    const float invStd0 = inv255 / 0.229f;
+                    const float invStd1 = inv255 / 0.224f;
+                    const float invStd2 = inv255 / 0.225f;
+                    const float bias0 = 0.485f / 0.229f;
+                    const float bias1 = 0.456f / 0.224f;
+                    const float bias2 = 0.406f / 0.225f;
+
+                    for (int y = 0; y < _inputSize; y++)
+                    {
+                        byte* row = basePtr + y * step;
+                        int rowOffset = y * _inputSize;
+                        for (int x = 0; x < _inputSize; x++)
+                        {
+                            int pi = x * 3;
+                            int ti = rowOffset + x;
+                            ch0[ti] = row[pi] * invStd0 - bias0;
+                            ch1[ti] = row[pi + 1] * invStd1 - bias1;
+                            ch2[ti] = row[pi + 2] * invStd2 - bias2;
+                        }
+                    }
+                }
+                else if (normalize01)
+                {
+                    const float inv255 = 1f / 255f;
+                    for (int y = 0; y < _inputSize; y++)
+                    {
+                        byte* row = basePtr + y * step;
+                        int rowOffset = y * _inputSize;
+                        for (int x = 0; x < _inputSize; x++)
+                        {
+                            int pi = x * 3;
+                            int ti = rowOffset + x;
+                            ch0[ti] = row[pi] * inv255;
+                            ch1[ti] = row[pi + 1] * inv255;
+                            ch2[ti] = row[pi + 2] * inv255;
+                        }
+                    }
+                }
+                else
+                {
+                    for (int y = 0; y < _inputSize; y++)
+                    {
+                        byte* row = basePtr + y * step;
+                        int rowOffset = y * _inputSize;
+                        for (int x = 0; x < _inputSize; x++)
+                        {
+                            int pi = x * 3;
+                            int ti = rowOffset + x;
+                            ch0[ti] = row[pi];
+                            ch1[ti] = row[pi + 1];
+                            ch2[ti] = row[pi + 2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private (float Scale, int PadX, int PadY) PreprocessLetterbox(Mat frame)
     {
         float scale = Math.Min((float)_inputSize / frame.Width, (float)_inputSize / frame.Height);
@@ -480,7 +622,13 @@ public sealed class YoloOnnxDetector : IDisposable
         int padY = isYolox ? 0 : (_inputSize - newH) / 2;
 
         Cv2.Resize(frame, _resizedMat, new Size(newW, newH), 0, 0, InterpolationFlags.Linear);
-        _paddedMat.SetTo(new Scalar(114, 114, 114));
+        var padKey = (newW, newH, padX, padY);
+        if (padKey != _lastPadKey)
+        {
+            // Chỉ tô nền 114 khi kích thước/tỉ lệ khung hình thay đổi (giảm 1 lần ghi toàn khung mỗi frame).
+            _paddedMat.SetTo(new Scalar(114, 114, 114));
+            _lastPadKey = padKey;
+        }
         using (var roi = new Mat(_paddedMat, new Rect(padX, padY, newW, newH)))
         {
             _resizedMat.CopyTo(roi);
@@ -494,47 +642,7 @@ public sealed class YoloOnnxDetector : IDisposable
             source = _rgbMat;
         }
 
-        int channelLength = _inputSize * _inputSize;
-        var span = _inputTensor.Buffer.Span;
-        int step = (int)source.Step();
-        unsafe
-        {
-            byte* basePtr = (byte*)source.DataPointer;
-            if (isYolox)
-            {
-                for (int y = 0; y < _inputSize; y++)
-                {
-                    byte* row = basePtr + y * step;
-                    int rowOffset = y * _inputSize;
-                    for (int x = 0; x < _inputSize; x++)
-                    {
-                        int pi = x * 3;
-                        int ti = rowOffset + x;
-                        span[ti] = row[pi];
-                        span[channelLength + ti] = row[pi + 1];
-                        span[2 * channelLength + ti] = row[pi + 2];
-                    }
-                }
-            }
-            else
-            {
-                const float inv255 = 1f / 255f;
-                for (int y = 0; y < _inputSize; y++)
-                {
-                    byte* row = basePtr + y * step;
-                    int rowOffset = y * _inputSize;
-                    for (int x = 0; x < _inputSize; x++)
-                    {
-                        int pi = x * 3;
-                        int ti = rowOffset + x;
-                        span[ti] = row[pi] * inv255;
-                        span[channelLength + ti] = row[pi + 1] * inv255;
-                        span[2 * channelLength + ti] = row[pi + 2] * inv255;
-                    }
-                }
-            }
-        }
-
+        CopyRgbToTensor(source, normalize01: !isYolox, imageNetNorm: false);
         return (scale, padX, padY);
     }
 

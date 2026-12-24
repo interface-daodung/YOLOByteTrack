@@ -153,8 +153,17 @@ if (catalogJsonPath is not null)
     Console.WriteLine($"[INFO] Nạp danh mục model từ: {catalogJsonPath} ({jsonCatalog.Count} model)");
 }
 var catalog = jsonCatalog.Count > 0 ? jsonCatalog : ModelCatalog.Normalize(settings.Model.Catalog);
-using var detector = OpenInitialDetector(settings, catalog, out var initialModel);
+var devices = ComputeDeviceCatalog.DetectDevices();
+Console.WriteLine($"[INFO] Backend suy luận: {ComputeDeviceCatalog.BackendName}");
+foreach (var dev in devices)
+{
+    var status = dev.Available ? $"Sẵn sàng ({dev.Detail})" : $"Không khả dụng ({dev.UnavailableReason})";
+    Console.WriteLine($"[INFO] Thiết bị [{dev.Label}]: {dev.Name} — {status}");
+}
+var initialDevice = ComputeDeviceCatalog.ResolveInitial(devices, RuntimeDeviceStore.Load(), settings.Model);
+using var detector = OpenInitialDetector(settings, catalog, initialDevice, out var initialModel);
 Console.WriteLine($"[INFO] Model: {initialModel.Name} ({initialModel.Path})");
+Console.WriteLine($"[INFO] Đang chạy trên: {detector.ActiveDeviceId.ToUpperInvariant()} · {detector.ActiveDeviceName} ({detector.ActiveProvider})");
 
 // cam1 (front_line: z = -1.963 < 0) => PHẢI sang TRÁI (RightToLeft).
 // cam2 (front_line_close: z = +1.9 > 0) => TRÁI sang PHẢI (LeftToRight).
@@ -196,6 +205,7 @@ var logger = new ProductLogService(settings.Counter.LogCsvPath);
 var state = new DashboardState();
 state.AttachRuntime(runtime);
 state.SetModel(initialModel.Id, initialModel.Name);
+state.SetDevice(detector.ActiveDeviceId, detector.ActiveDeviceKind, detector.ActiveDeviceName, detector.ActiveProvider);
 state.SetMode(activeMode, counter.Direction);
 ApplySourceState(activeMode);
 
@@ -269,7 +279,7 @@ async Task<ModeSwitchResult> SwitchModeAsync(string targetMode, bool? nextRealTi
     {
         if (dualVideo is null)
         {
-            return new ModeSwitchResult(false, activeMode, "Chưa có cặp file data/paint_conveyor_cam1.mp4 và cam2.mp4.");
+            return new ModeSwitchResult(false, activeMode, "Chưa có cặp file video đồng bộ cam1/cam2 trong data/.");
         }
 
         lock (pipelineLock)
@@ -430,6 +440,57 @@ async Task<DetectorSwitchResult> SwitchModelAsync(string modelId)
     return result;
 }
 
+async Task<DeviceSwitchResult> SwitchDeviceAsync(string deviceId)
+{
+    var target = devices.FirstOrDefault(d => string.Equals(d.Id, deviceId, StringComparison.OrdinalIgnoreCase));
+    if (target is null)
+    {
+        return new DeviceSwitchResult(false, $"Không tìm thấy thiết bị '{deviceId}'.");
+    }
+
+    if (!target.Available)
+    {
+        return new DeviceSwitchResult(false,
+            string.IsNullOrWhiteSpace(target.UnavailableReason)
+                ? $"Thiết bị '{target.Label}' không khả dụng trên máy này."
+                : target.UnavailableReason);
+    }
+
+    var result = await detector.SwitchDeviceAsync(target);
+    if (!result.Ok)
+    {
+        Console.Error.WriteLine($"[WARN] Đổi thiết bị thất bại ({target.Label}): {result.Error}");
+        return result;
+    }
+
+    state.SetDevice(
+        result.DeviceId ?? detector.ActiveDeviceId,
+        result.DeviceKind ?? detector.ActiveDeviceKind,
+        result.DeviceName ?? detector.ActiveDeviceName,
+        result.Provider ?? detector.ActiveProvider);
+
+    if (!benchmarkRunner.IsRunning && string.Equals(activeMode, "video", StringComparison.OrdinalIgnoreCase))
+    {
+        // Reset pipeline để FPS / Infer ms / GT phản ánh sạch sẽ thiết bị mới.
+        ResetPipelineState();
+    }
+
+    if (!result.FellBackToCpu)
+    {
+        try
+        {
+            RuntimeDeviceStore.Save(target.Id);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[WARN] Không lưu được lựa chọn thiết bị: {ex.Message}");
+        }
+    }
+
+    Console.WriteLine($"[INFO] Đã đổi thiết bị: {result.DeviceKind?.ToUpperInvariant()} · {result.DeviceName} ({result.Provider})");
+    return result;
+}
+
 var cts = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) =>
 {
@@ -464,6 +525,9 @@ TaskScheduler.UnobservedTaskException += (_, e) =>
 };
 
 DashboardServer? dashboard = null;
+using PreviewEncoderWorker? previewEncoder = settings.Dashboard.Enabled
+    ? new PreviewEncoderWorker(state, settings.Dashboard.PreviewWidth, settings.Dashboard.JpegQuality)
+    : null;
 if (settings.Dashboard.Enabled)
 {
     try
@@ -483,7 +547,9 @@ if (settings.Dashboard.Enabled)
             cam1VideoPath: cam1VideoPath,
             cam2VideoPath: cam2VideoPath,
             benchmarkStore: benchmarkStore,
-            benchmarkRunner: benchmarkRunner);
+            benchmarkRunner: benchmarkRunner,
+            devices: devices,
+            switchDevice: SwitchDeviceAsync);
         Console.WriteLine($"[INFO] Dashboard: {dashboard.Url}");
         Console.WriteLine($"[INFO] MJPEG Cam1: {dashboard.Url.TrimEnd('/')}/stream.mjpg");
         Console.WriteLine($"[INFO] MJPEG Cam2: {dashboard.Url.TrimEnd('/')}/cam2.mjpg");
@@ -579,8 +645,8 @@ try
                 long targetFrameIdx = (long)Math.Floor(elapsedSec * videoFps);
                 if (!dualVideo.TryReadPairAtFrame(targetFrameIdx, out var f1, out var f2, out frameIdx, out loopCount, out frameSkipped))
                 {
-                    // Chạy nhanh hơn tốc độ dây chuyền thật: nghỉ nhẹ chờ tới frame kế tiếp.
-                    Thread.Sleep(4);
+                    // Chạy nhanh hơn tốc độ dây chuyền thật: nghỉ 1ms để tránh timer Windows làm trễ >15ms.
+                    Thread.Sleep(1);
                     continue;
                 }
 
@@ -611,8 +677,9 @@ try
             frame = f1;
         }
 
-        using (frame)
-        using (cam2Frame)
+        Mat? frameToDispose = frame;
+        Mat? cam2ToDispose = cam2Frame;
+        try
         {
             var cfg = runtime.Snapshot();
             detector.ConfidenceThreshold = cfg.ConfidenceThreshold;
@@ -759,13 +826,73 @@ try
                     }
                 }
 
-                byte[]? previewJpeg = null;
-                byte[]? cam2Jpeg = null;
-                // Tối ưu CPU: bỏ qua encode JPEG khi không có trình duyệt đang xem (vẫn cập nhật mỗi 15 frame cho /snapshot.jpg).
+                // Tách toàn bộ vẽ box/trail/HUD và nén JPEG sang luồng nền (không chặn vòng lặp inference CPU/VGA/iGPU).
                 bool encodeCam1 = settings.Dashboard.Enabled && (state.HasCam1Viewers || frameIdx % 15 == 0);
                 bool encodeCam2 = settings.Dashboard.Enabled && cam2Frame is not null && (state.HasCam2Viewers || frameIdx == 0);
 
-                if (showWindow || encodeCam1)
+                if (previewEncoder is not null && (encodeCam1 || encodeCam2) && previewEncoder.CanAccept)
+                {
+                    var t1Snap = new TrackRenderSnapshot[tracks.Count];
+                    for (int i = 0; i < tracks.Count; i++)
+                    {
+                        var t = tracks[i];
+                        t1Snap[i] = new TrackRenderSnapshot(t.TrackId, t.ClassName, t.Confidence, t.BoundingBox, t.Center);
+                    }
+
+                    TrackRenderSnapshot[]? t2Snap = null;
+                    if (encodeCam2 && tracks2 is not null)
+                    {
+                        t2Snap = new TrackRenderSnapshot[tracks2.Count];
+                        for (int i = 0; i < tracks2.Count; i++)
+                        {
+                            var t = tracks2[i];
+                            t2Snap[i] = new TrackRenderSnapshot(t.TrackId, t.ClassName, t.Confidence, t.BoundingBox, t.Center);
+                        }
+                    }
+
+                    Mat? handoff1 = null;
+                    if (encodeCam1)
+                    {
+                        if (showWindow)
+                        {
+                            handoff1 = frame.Clone();
+                        }
+                        else
+                        {
+                            handoff1 = frame;
+                            frameToDispose = null;
+                        }
+                    }
+
+                    Mat? handoff2 = null;
+                    if (encodeCam2 && cam2Frame is not null && t2Snap is not null)
+                    {
+                        handoff2 = cam2Frame;
+                        cam2ToDispose = null;
+                    }
+
+                    previewEncoder.TryEnqueue(new PreviewRenderJob
+                    {
+                        Cam1Frame = handoff1,
+                        Cam2Frame = handoff2,
+                        Cam1Tracks = t1Snap,
+                        Cam2Tracks = t2Snap,
+                        Cam1Trails = encodeCam1 && cfg.TrailsEnabled ? trailStore.Snapshot() : [],
+                        Cam2Trails = encodeCam2 && cfg.TrailsEnabled ? trailStore2.Snapshot() : null,
+                        Cam1CounterSettings = settings.Counter,
+                        Cam2CounterSettings = cam2CounterSettings,
+                        TrailSettings = trailSettings,
+                        Config = cfg,
+                        FilteredDetections = cfg.ShowFiltered ? detector.LastSuppressedDetections : null,
+                        Cam1Total = counter.TotalCount,
+                        Cam2Total = counter2.TotalCount,
+                        FusionTotal = fusion.FusionTotal,
+                        Fps = currentFps,
+                        GroundTruth = gtSnap,
+                    });
+                }
+
+                if (showWindow)
                 {
                     FrameRenderer.Draw(frame, tracks, counter, settings.Counter, currentFps, trailStore, trailSettings,
                         new RenderOptions
@@ -778,30 +905,7 @@ try
                         });
                 }
 
-                if (encodeCam1)
-                {
-                    previewJpeg = EncodeJpeg(frame, settings.Dashboard.PreviewWidth, settings.Dashboard.JpegQuality);
-                }
-
-                if (encodeCam2 && cam2Frame is not null && tracks2 is not null)
-                {
-                    FrameRenderer.Draw(cam2Frame, tracks2, counter2, cam2CounterSettings, currentFps, trailStore2, trailSettings,
-                        new RenderOptions
-                        {
-                            ShowBoxes = cfg.ShowBoxes,
-                            ShowLine = cfg.ShowLine,
-                            ShowHud = false,
-                            ShowFiltered = false,
-                        });
-                    DrawCam2Overlay(cam2Frame, gtSnap, counter2.TotalCount, fusion.FusionTotal);
-                    cam2Jpeg = EncodeJpeg(cam2Frame, settings.Dashboard.PreviewWidth, settings.Dashboard.JpegQuality);
-                }
-
-                state.PublishFrame(previewJpeg, currentFps, tracks.Count, detections.Count + (detections2?.Count ?? 0));
-                if (cam2Jpeg is not null)
-                {
-                    state.PublishCam2Frame(cam2Jpeg);
-                }
+                state.PublishFrame(null, currentFps, tracks.Count, detections.Count + (detections2?.Count ?? 0));
             }
 
             if (shouldCompleteBench)
@@ -829,6 +933,11 @@ try
                     Thread.Sleep((int)remainMs);
                 }
             }
+        }
+        finally
+        {
+            frameToDispose?.Dispose();
+            cam2ToDispose?.Dispose();
         }
     }
 }
@@ -872,73 +981,30 @@ void CompleteCurrentBenchmark(double conveyorElapsedSec)
             Cam1ByClass: fusion.Cam1ByClass,
             Cam2ByClass: fusion.Cam2ByClass,
             FusionByClass: fusion.FusionByClass,
-            GroundTruthByClass: gt.ByClass);
+            GroundTruthByClass: gt.ByClass,
+            Device: detector.ActiveDeviceId,
+            Provider: detector.ActiveProvider);
     }
 
     benchmarkRunner.CompleteCurrentModel(snapshot);
 }
 
-static void DrawCam2Overlay(Mat cam2, GroundTruthSnapshot? gt, int cam2Count, int fusionCount)
-{
-    if (gt is null) return;
-    Cv2.Rectangle(cam2, new Rect(10, 10, 355, 76), new Scalar(0, 0, 0), -1);
-    Cv2.PutText(
-        cam2,
-        $"C2: {cam2Count} | Fusion: {fusionCount} | GT: {gt.GroundTruth}",
-        new Point(18, 36),
-        HersheyFonts.HersheySimplex,
-        0.58,
-        new Scalar(153, 211, 52),
-        2);
-    Cv2.PutText(
-        cam2,
-        $"Cum: {gt.Clusters} | Frame {gt.FrameIdx % Math.Max(1, gt.TotalFrames)}/{gt.TotalFrames} | L{gt.LoopCount} | {gt.SimTimeSec:F1}s",
-        new Point(18, 66),
-        HersheyFonts.HersheySimplex,
-        0.46,
-        new Scalar(255, 255, 255),
-        1);
-}
-
 static SwitchableDetector OpenInitialDetector(
     AppSettings settings,
     IReadOnlyList<ModelCatalogEntry> catalog,
+    ComputeDeviceInfo initialDevice,
     out ModelCatalogEntry model)
 {
     model = ModelCatalog.ResolveInitial(catalog, RuntimeModelStore.Load(), settings.Model);
     try
     {
-        return new SwitchableDetector(settings.Model, model);
+        return new SwitchableDetector(settings.Model, model, initialDevice);
     }
     catch (Exception ex) when (model.Id != ModelCatalog.ImplicitId)
     {
         Console.Error.WriteLine($"[WARN] Không nạp được model đã lưu '{model.Name}': {ex.Message} - dùng model mặc định.");
         RuntimeModelStore.Clear();
         model = ModelCatalog.ResolveInitial(catalog, null, settings.Model);
-        return new SwitchableDetector(settings.Model, model);
-    }
-}
-
-static byte[]? EncodeJpeg(Mat frame, int maxWidth, int quality)
-{
-    Mat? resized = null;
-    try
-    {
-        Mat source = frame;
-        if (maxWidth > 0 && frame.Width > maxWidth)
-        {
-            resized = new Mat();
-            int height = (int)Math.Round(frame.Height * (maxWidth / (double)frame.Width));
-            Cv2.Resize(frame, resized, new Size(maxWidth, height), 0, 0, InterpolationFlags.Linear);
-            source = resized;
-        }
-
-        Cv2.ImEncode(".jpg", source, out byte[] buffer,
-            new ImageEncodingParam(ImwriteFlags.JpegQuality, Math.Clamp(quality, 1, 100)));
-        return buffer;
-    }
-    finally
-    {
-        resized?.Dispose();
+        return new SwitchableDetector(settings.Model, model, initialDevice);
     }
 }

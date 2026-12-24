@@ -22,6 +22,9 @@ public sealed record SourceChangeRequest(string? RtspUrl);
 /// <summary>Body của POST /api/models để đổi model ONNX đang chạy.</summary>
 public sealed record ModelSwitchRequest(string? Id);
 
+/// <summary>Body của POST /api/devices để đổi thiết bị suy luận (CPU / VGA / iGPU).</summary>
+public sealed record DeviceSwitchRequest(string? Id);
+
 /// <summary>Body của POST /api/mode để chuyển giữa Video Benchmark đồng bộ và RTSP Live.</summary>
 public sealed record ModeSwitchRequest(string? Mode, bool? RealTimePacing = null);
 
@@ -39,6 +42,8 @@ public sealed record ModeSwitchResult(bool Ok, string Mode, string? Error = null
 ///   POST /api/source    -> đổi link RTSP đang chạy (không cần khởi động lại)
 ///   GET  /api/models    -> danh sách model ONNX chọn được (kèm mô tả) + model đang chạy
 ///   POST /api/models    -> đổi model ONNX đang chạy (không cần khởi động lại)
+///   GET  /api/devices   -> danh sách thiết bị tính toán (CPU / VGA / iGPU) tự phát hiện + thiết bị đang chạy
+///   POST /api/devices   -> đổi thiết bị suy luận đang chạy (không cần khởi động lại)
 ///   GET  /api/config    -> cấu hình demo đang chạy (conf, IoU, box, tail, box bị lọc, ...)
 ///   POST /api/config    -> chỉnh cấu hình demo lúc đang chạy (chỉ gửi trường cần đổi)
 ///   POST /api/config/reset -> đưa cấu hình demo về mặc định trong appsettings.json
@@ -93,7 +98,9 @@ public sealed class DashboardServer : IAsyncDisposable
         string? cam1VideoPath = null,
         string? cam2VideoPath = null,
         BenchmarkStore? benchmarkStore = null,
-        BenchmarkBatchRunner? benchmarkRunner = null)
+        BenchmarkBatchRunner? benchmarkRunner = null,
+        IReadOnlyList<ComputeDeviceInfo>? devices = null,
+        Func<string, Task<DeviceSwitchResult>>? switchDevice = null)
     {
         string url = NormalizeUrl(settings.Url);
 
@@ -288,6 +295,88 @@ public sealed class DashboardServer : IAsyncDisposable
 
         var store = benchmarkStore ?? new BenchmarkStore();
         var runner = benchmarkRunner ?? new BenchmarkBatchRunner(store);
+        var deviceList = devices ?? ComputeDeviceCatalog.DetectDevices();
+
+        app.MapGet("/api/devices", () =>
+        {
+            var snap = state.Snapshot();
+            return Results.Json(new
+            {
+                ok = true,
+                backend = snap.BackendName,
+                current = snap.DeviceId,
+                currentKind = snap.DeviceKind,
+                currentName = snap.DeviceName,
+                provider = snap.DeviceProvider,
+                devices = deviceList.Select(d => new
+                {
+                    id = d.Id,
+                    kind = d.Kind,
+                    label = d.Label,
+                    name = d.Name,
+                    available = d.Available,
+                    adapterIndex = d.AdapterIndex,
+                    vendor = d.Vendor,
+                    dedicatedMemoryMb = d.DedicatedMemoryMb,
+                    sharedMemoryMb = d.SharedMemoryMb,
+                    detail = d.Detail,
+                    unavailableReason = d.UnavailableReason,
+                }),
+            });
+        });
+
+        app.MapPost("/api/devices", async (HttpContext context) =>
+        {
+            if (switchDevice is null)
+            {
+                return Results.Json(new { ok = false, error = "Chức năng đổi thiết bị chưa được bật." }, statusCode: 400);
+            }
+
+            if (runner.IsRunning)
+            {
+                return Results.Json(new { ok = false, error = "Đang chạy Benchmark All, vui lòng dừng trước khi đổi thiết bị." }, statusCode: 409);
+            }
+
+            DeviceSwitchRequest? request;
+            try
+            {
+                request = await context.Request.ReadFromJsonAsync<DeviceSwitchRequest>(context.RequestAborted);
+            }
+            catch (JsonException)
+            {
+                return Results.BadRequest(new { ok = false, error = "Dữ liệu gửi lên không phải JSON hợp lệ." });
+            }
+            catch (InvalidOperationException)
+            {
+                return Results.BadRequest(new { ok = false, error = "Thiếu nội dung yêu cầu." });
+            }
+
+            var id = ComputeDeviceCatalog.NormalizeDeviceId(request?.Id);
+            if (string.IsNullOrWhiteSpace(id))
+            {
+                return Results.BadRequest(new { ok = false, error = "Thiếu id thiết bị cần chọn (cpu / vga / igpu)." });
+            }
+
+            logger.LogInformation("Yêu cầu đổi thiết bị suy luận từ dashboard: {DeviceId}", id);
+            var result = await switchDevice(id);
+            if (!result.Ok)
+            {
+                return Results.Json(
+                    new { ok = false, error = result.Error ?? "Không thể đổi thiết bị suy luận." },
+                    statusCode: 400);
+            }
+
+            return Results.Json(new
+            {
+                ok = true,
+                id = result.DeviceId,
+                kind = result.DeviceKind,
+                name = result.DeviceName,
+                provider = result.Provider,
+                fellBackToCpu = result.FellBackToCpu,
+                warning = result.FellBackToCpu ? result.Error : null,
+            });
+        });
         object gtLock = new();
         int groundTruthCount = 0;
         int groundTruthClusters = 0;
@@ -384,7 +473,7 @@ public sealed class DashboardServer : IAsyncDisposable
                 return Results.Json(new
                 {
                     ok = false,
-                    error = "Cần cặp video đồng bộ data/paint_conveyor_cam1.mp4 và cam2.mp4 để chạy Benchmark All có Ground Truth."
+                    error = "Cần cặp video đồng bộ cam1/cam2 trong data/ để chạy Benchmark All có Ground Truth."
                 }, statusCode: 400);
             }
 
@@ -463,9 +552,10 @@ public sealed class DashboardServer : IAsyncDisposable
             var notes = body is not null && body.TryGetValue("notes", out var nEl) ? nEl.GetString() ?? "" : "";
             if (string.IsNullOrWhiteSpace(notes))
             {
+                var devLabel = string.IsNullOrWhiteSpace(snap.DeviceId) || snap.DeviceId == "-" ? "" : $"{snap.DeviceId.ToUpperInvariant()} · ";
                 notes = string.Equals(snap.Mode, "video", StringComparison.OrdinalIgnoreCase)
-                    ? $"manual · {(snap.RealTimePacing ? "RT-skip" : "seq")} · Vòng {snap.LoopCount} · {snap.ConveyorElapsedSec:F0}s · skip {snap.SkipPct:F1}%"
-                    : "rtsp";
+                    ? $"manual · {devLabel}{(snap.RealTimePacing ? "RT-skip" : "seq")} · Vòng {snap.LoopCount} · {snap.ConveyorElapsedSec:F0}s · skip {snap.SkipPct:F1}%"
+                    : $"rtsp · {devLabel}{snap.DeviceProvider}";
             }
 
             var counted = string.Equals(snap.Mode, "video", StringComparison.OrdinalIgnoreCase) && snap.FusionTotal > 0
@@ -509,7 +599,9 @@ public sealed class DashboardServer : IAsyncDisposable
                 Cam1ByClass: new Dictionary<string, int>(snap.Cam1ByClass, StringComparer.OrdinalIgnoreCase),
                 Cam2ByClass: new Dictionary<string, int>(snap.Cam2ByClass, StringComparer.OrdinalIgnoreCase),
                 FusionByClass: new Dictionary<string, int>(predByClass, StringComparer.OrdinalIgnoreCase),
-                GroundTruthByClass: new Dictionary<string, int>(gtByClass, StringComparer.OrdinalIgnoreCase)));
+                GroundTruthByClass: new Dictionary<string, int>(gtByClass, StringComparer.OrdinalIgnoreCase),
+                Device: snap.DeviceId,
+                Provider: snap.DeviceProvider));
             return Results.Json(rec);
         });
 
