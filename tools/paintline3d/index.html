@@ -154,9 +154,12 @@
       paintFinish: params.get('finish') || 'metallic',
       postfx: params.get('postfx') != null ? params.get('postfx') === '1' || params.get('postfx') === 'true' : undefined,
       raytrace: params.get('rt') != null ? params.get('rt') === '1' || params.get('rt') === 'true' : undefined,
+      fps: params.get('fps') ? Number(params.get('fps')) : undefined,
+      duration: params.get('duration') ? Number(params.get('duration')) : undefined,
+      speed: params.get('speed') ? Number(params.get('speed')) : undefined,
     });
 
-    window.__SCENE = { fps: app.fps, duration: app.duration, frames: app.frames };
+    window.__SCENE = { fps: app.fps, duration: app.duration, frames: app.frames, wrap: app.wrap, speed: app.speed };
     window.__renderAt = (t, fmt = 'image/png') => {
       app.renderAt(t);
       return app.canvas.toDataURL(fmt, 0.97).split(',')[1];

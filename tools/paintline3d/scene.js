@@ -1458,6 +1458,13 @@ async function loadAllPartPrototypes(maxAniso = 8) {
 }
 
 export async function init(canvas, opts = {}) {
+  const activeFps = Number(opts.fps) > 0 ? Number(opts.fps) : FPS;
+  const activeSpeed = Number(opts.speed) > 0 ? Number(opts.speed) : null;
+  const activeDuration = activeSpeed
+    ? WRAP / activeSpeed
+    : (Number(opts.duration) > 0 ? Number(opts.duration) : DURATION);
+  const activeFrames = Math.round(activeFps * activeDuration);
+
   RectAreaLightUniformsLib.init();
   const quality = opts.quality || 'ultra'; // 'draft' | 'high' | 'ultra'
   const superSample = opts.superSample ?? (quality === 'ultra' ? 1.5 : quality === 'high' ? 1.25 : 1.0);
@@ -1710,7 +1717,7 @@ export async function init(canvas, opts = {}) {
 
   function renderAt(t) {
     // Đi đúng 1 vòng WRAP mỗi loop -> frame cuối nối liền frame đầu (loop kín).
-    const travel = ((t % DURATION) / DURATION) * WRAP;
+    const travel = ((t % activeDuration) / activeDuration) * WRAP;
     for (const rack of racks) {
       let x = rack.userData.baseX + travel;
       // Wrap smoothly in [-WRAP/2, WRAP/2)
@@ -1720,8 +1727,8 @@ export async function init(canvas, opts = {}) {
       // Subtle natural sway of hanging rack
       if (rack.userData.hanger) {
         const phase = rack.userData.phase;
-        rack.userData.hanger.rotation.z = Math.sin((t / DURATION) * Math.PI * 2 + phase) * 0.015;
-        rack.userData.hanger.rotation.x = Math.cos((t / DURATION) * Math.PI * 2 + phase * 1.3) * 0.010;
+        rack.userData.hanger.rotation.z = Math.sin((t / activeDuration) * Math.PI * 2 + phase) * 0.015;
+        rack.userData.hanger.rotation.x = Math.cos((t / activeDuration) * Math.PI * 2 + phase * 1.3) * 0.010;
       }
     }
     postfx.render(t);
@@ -1747,9 +1754,11 @@ export async function init(canvas, opts = {}) {
   renderAt(0);
 
   return {
-    fps: FPS,
-    duration: DURATION,
-    frames: FRAMES,
+    fps: activeFps,
+    duration: activeDuration,
+    frames: activeFrames,
+    wrap: WRAP,
+    speed: WRAP / activeDuration,
     canvas,
     scene,
     renderer,

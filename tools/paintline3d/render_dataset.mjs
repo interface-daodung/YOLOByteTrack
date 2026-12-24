@@ -149,7 +149,10 @@ async function main() {
   const ss = argValue('--ss');
   const finish = argValue('--finish') || 'gloss';
   const postfx = argValue('--postfx');
+  const rt = argValue('--rt');
   const realistic = process.argv.includes('--realistic');
+  const lightRange = (argValue('--light-range') || '').split(',').map(Number).filter((v) => !Number.isNaN(v));
+  const exposureRange = (argValue('--exposure-range') || '').split(',').map(Number).filter((v) => !Number.isNaN(v));
 
   const rng = mulberry32(seed);
   const dirs = {
@@ -193,6 +196,8 @@ async function main() {
     if (ss) renderQuery.set('ss', ss);
     renderQuery.set('finish', finish);
     if (postfx != null) renderQuery.set('postfx', postfx);
+    if (rt != null) renderQuery.set('rt', rt);
+    else if (realistic) renderQuery.set('rt', '1');
     await page.goto(`http://127.0.0.1:${port}/dataset.html?${renderQuery.toString()}`, {
       waitUntil: 'load',
       timeout: 60000,
@@ -259,9 +264,13 @@ async function main() {
         };
       }
 
+      const minLight = lightRange.length === 2 ? lightRange[0] : 0.55;
+      const maxLight = lightRange.length === 2 ? lightRange[1] : 1.45;
+      const minExp = exposureRange.length === 2 ? exposureRange[0] : 0.8;
+      const maxExp = exposureRange.length === 2 ? exposureRange[1] : 1.35;
       const look = {
-        light: +rand(rng, 0.55, 1.45).toFixed(3),
-        exposure: +rand(rng, 0.8, 1.35).toFixed(3),
+        light: +rand(rng, minLight, maxLight).toFixed(3),
+        exposure: +rand(rng, minExp, maxExp).toFixed(3),
       };
 
       const cfg = {

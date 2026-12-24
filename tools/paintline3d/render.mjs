@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..', '..');
@@ -38,6 +38,13 @@ const KEEP_FRAMES = process.argv.includes('--keep-frames');
 const SERVE_MODE = process.argv.includes('--serve');
 const FORCE_CPU = process.argv.includes('--cpu');
 const TWO_CAM = process.argv.includes('--two-cam');
+const MAX_FRAMES = argValue('--max-frames') ? parseInt(argValue('--max-frames'), 10) : null;
+const START_FRAME = argValue('--start-frame') ? parseInt(argValue('--start-frame'), 10) : 0;
+const END_FRAME = argValue('--end-frame') ? parseInt(argValue('--end-frame'), 10) : null; // exclusive
+const NO_PREVIEW = process.argv.includes('--no-preview');
+const CQ = argValue('--cq') || '16';
+const CODEC = (argValue('--codec') || 'h264').toLowerCase(); // 'h264' | 'hevc'
+const GOP = argValue('--gop') ? parseInt(argValue('--gop'), 10) : null;
 
 const BASE_BROWSER_ARGS = [
   '--no-sandbox',
@@ -166,15 +173,85 @@ function findFfmpeg() {
   return 'ffmpeg';
 }
 
-function run(cmd, args, opts = {}) {
+function probeEncoder(ffmpegBin, encoder) {
+  const res = spawnSync(
+    ffmpegBin,
+    ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=black:s=256x256:d=0.1', '-frames:v', '1', '-c:v', encoder, '-f', 'null', '-'],
+    { stdio: ['ignore', 'ignore', 'pipe'] }
+  );
+  return res.status === 0;
+}
+
+function chooseVideoEncoder(ffmpegBin) {
+  const wantHevc = CODEC === 'hevc' || CODEC === 'h265';
+  const gpuEnc = wantHevc ? 'hevc_nvenc' : 'h264_nvenc';
+  const cpuEnc = wantHevc ? 'libx265' : 'libx264';
+  if (!FORCE_CPU && probeEncoder(ffmpegBin, gpuEnc)) {
+    return { encoder: gpuEnc, mode: 'gpu', wantHevc };
+  }
+  return { encoder: cpuEnc, mode: 'cpu', wantHevc };
+}
+
+function buildEncodeArgs({ encoder, mode, wantHevc, fps, outVideo }) {
+  const gop = GOP || Math.round(fps * 4);
+  const common = [
+    '-vf', 'scale=in_range=full:out_range=limited:out_color_matrix=bt709,format=yuv420p',
+    '-color_range', 'tv',
+    '-colorspace', 'bt709',
+    '-color_primaries', 'bt709',
+    '-color_trc', 'bt709',
+    '-g', String(gop),
+    '-pix_fmt', 'yuv420p',
+    '-movflags', '+faststart',
+  ];
+  if (mode === 'gpu') {
+    const args = ['-c:v', encoder, '-preset', 'p5', '-rc', 'vbr', '-cq', String(CQ), '-b:v', '0'];
+    if (!wantHevc) args.push('-profile:v', 'high');
+    return [...args, ...common, outVideo];
+  }
+  const args = ['-c:v', encoder, '-preset', wantHevc ? 'medium' : 'slow', '-crf', String(CQ)];
+  if (!wantHevc) args.push('-profile:v', 'high');
+  return [...args, ...common, outVideo];
+}
+
+function writePipe(stream, buf) {
   return new Promise((resolve, reject) => {
-    const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'], ...opts });
-    let err = '';
-    p.stderr.on('data', (d) => (err += d.toString()));
-    p.stdout.on('data', () => {});
-    p.on('error', reject);
-    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`${cmd} exited ${code}\n${err.slice(-3000)}`))));
+    if (stream.destroyed || !stream.writable) {
+      reject(new Error('ffmpeg stdin closed unexpectedly'));
+      return;
+    }
+    const ok = stream.write(buf, (err) => {
+      if (err) reject(err);
+    });
+    if (ok) {
+      resolve();
+      return;
+    }
+    const onDrain = () => {
+      cleanup();
+      resolve();
+    };
+    const onError = (err) => {
+      cleanup();
+      reject(err);
+    };
+    const cleanup = () => {
+      stream.off('drain', onDrain);
+      stream.off('error', onError);
+    };
+    stream.once('drain', onDrain);
+    stream.once('error', onError);
   });
+}
+
+function formatDuration(sec) {
+  const s = Math.max(0, Math.round(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const r = s % 60;
+  if (h > 0) return `${h}h${String(m).padStart(2, '0')}m${String(r).padStart(2, '0')}s`;
+  if (m > 0) return `${m}m${String(r).padStart(2, '0')}s`;
+  return `${r}s`;
 }
 
 function startServer(listenPort = 0) {
@@ -251,6 +328,9 @@ function buildQueryFromOptions() {
   const rt = argValue('--rt') || cfg.rt;
   const width = argValue('--width') || cfg.width || '2560';
   const height = argValue('--height') || cfg.height || '1440';
+  const fps = argValue('--fps');
+  const speed = argValue('--speed');
+  const duration = argValue('--duration');
 
   const q = new URLSearchParams();
   if (preset) q.set('preset', preset);
@@ -263,6 +343,9 @@ function buildQueryFromOptions() {
   q.set('finish', finish);
   if (postfx != null) q.set('postfx', postfx);
   if (rt != null) q.set('rt', rt);
+  if (fps) q.set('fps', fps);
+  if (speed) q.set('speed', speed);
+  if (duration) q.set('duration', duration);
   q.set('w', width);
   q.set('h', height);
   return q.toString();
@@ -275,6 +358,9 @@ function clearFrames() {
 
 async function renderPass({ port, query, outVideo, previewPath, viewport }) {
   const { browser } = await launchBrowserWithFallback();
+  let ffmpegProc = null;
+  let ffmpegDone = null;
+  let ffmpegErr = '';
   try {
     const page = await browser.newPage();
     page.on('console', (m) => console.log('[page]', m.text()));
@@ -287,73 +373,95 @@ async function renderPass({ port, query, outVideo, previewPath, viewport }) {
     await page.waitForFunction('window.__ready === true', { timeout: 180000 });
 
     const info = await page.evaluate(() => window.__SCENE);
-    console.log(`[paintline3d] scene: ${info.frames} frames @ ${info.fps} fps (${info.duration}s)`);
+    const startIdx = Math.max(0, START_FRAME || 0);
+    const endIdx = END_FRAME != null
+      ? Math.min(info.frames, END_FRAME)
+      : (MAX_FRAMES ? Math.min(info.frames, startIdx + MAX_FRAMES) : info.frames);
+    const totalFrames = Math.max(0, endIdx - startIdx);
+    const speedStr = info.speed ? ` @ ${info.speed.toFixed(4)} m/s (${(info.speed * 60).toFixed(2)} m/min)` : '';
+    console.log(`[paintline3d] scene: frames [${startIdx}..${endIdx}) = ${totalFrames}/${info.frames} @ ${info.fps} fps (${info.duration.toFixed(2)}s)${speedStr}`);
 
     const ext = PREVIEW_ONLY ? 'png' : 'jpg';
     const mime = PREVIEW_ONLY ? 'image/png' : 'image/jpeg';
-    const started = Date.now();
-    const framesToRender = PREVIEW_ONLY ? 1 : info.frames;
-    for (let i = 0; i < framesToRender; i++) {
-      const t = PREVIEW_ONLY ? 1.5 : i / info.fps;
-      const b64 = await page.evaluate((tArg, mArg) => window.__renderAt(tArg, mArg), t, mime);
-      fs.writeFileSync(path.join(FRAMES_DIR, `frame_${String(i).padStart(4, '0')}.${ext}`), Buffer.from(b64, 'base64'));
 
-      if (i % 30 === 0 || i === framesToRender - 1) {
-        const pct = (((i + 1) / framesToRender) * 100).toFixed(0);
-        console.log(`[paintline3d] frame ${i + 1}/${framesToRender} (${pct}%)`);
-      }
+    if (!PREVIEW_ONLY) {
+      fs.mkdirSync(path.dirname(outVideo), { recursive: true });
+      const ffmpegBin = findFfmpeg();
+      const enc = chooseVideoEncoder(ffmpegBin);
+      const encodeArgs = buildEncodeArgs({ ...enc, fps: info.fps, outVideo });
+      const ffmpegArgs = [
+        '-y',
+        '-f', 'image2pipe',
+        '-vcodec', 'mjpeg',
+        '-framerate', String(info.fps),
+        '-i', 'pipe:0',
+        ...encodeArgs,
+      ];
+      console.log(`[paintline3d] piping directly to ffmpeg (${enc.encoder}, cq=${CQ}, gop=${GOP || Math.round(info.fps * 4)}) -> ${path.relative(ROOT, outVideo)}`);
+      ffmpegProc = spawn(ffmpegBin, ffmpegArgs, { stdio: ['pipe', 'ignore', 'pipe'] });
+      ffmpegProc.stderr.on('data', (d) => {
+        ffmpegErr += d.toString();
+        if (ffmpegErr.length > 8000) ffmpegErr = ffmpegErr.slice(-8000);
+      });
+      ffmpegProc.stdin.on('error', () => {
+        // Handled by writePipe / ffmpegDone
+      });
+      ffmpegDone = new Promise((resolve, reject) => {
+        ffmpegProc.on('error', reject);
+        ffmpegProc.on('close', (code) =>
+          code === 0 ? resolve() : reject(new Error(`ffmpeg exited ${code}\n${ffmpegErr.slice(-3000)}`))
+        );
+      });
     }
-    console.log(`[paintline3d] frames done in ${((Date.now() - started) / 1000).toFixed(1)}s`);
 
-    if (previewPath) {
-      fs.mkdirSync(path.dirname(previewPath), { recursive: true });
-      fs.copyFileSync(path.join(FRAMES_DIR, `frame_0000.${ext}`), previewPath);
-      console.log(`[paintline3d] preview -> ${path.relative(ROOT, previewPath)}`);
+    const started = Date.now();
+    const framesToRender = PREVIEW_ONLY ? 1 : totalFrames;
+    const logEvery = framesToRender >= 600 ? 120 : 30;
+    for (let i = 0; i < framesToRender; i++) {
+      const frameIdx = startIdx + i;
+      const t = PREVIEW_ONLY ? 1.5 : frameIdx / info.fps;
+      const b64 = await page.evaluate((tArg, mArg) => window.__renderAt(tArg, mArg), t, mime);
+      const buf = Buffer.from(b64, 'base64');
+
+      if (i === 0 && previewPath && !NO_PREVIEW) {
+        fs.mkdirSync(path.dirname(previewPath), { recursive: true });
+        fs.writeFileSync(previewPath, buf);
+        console.log(`[paintline3d] preview -> ${path.relative(ROOT, previewPath)}`);
+      }
+
+      if (KEEP_FRAMES) {
+        fs.writeFileSync(path.join(FRAMES_DIR, `frame_${String(frameIdx).padStart(6, '0')}.${ext}`), buf);
+      }
+
+      if (!PREVIEW_ONLY) {
+        await writePipe(ffmpegProc.stdin, buf);
+      }
+
+      if (i % logEvery === 0 || i === framesToRender - 1) {
+        const done = i + 1;
+        const elapsed = (Date.now() - started) / 1000;
+        const rate = elapsed > 0 ? done / elapsed : 0;
+        const eta = rate > 0 ? (framesToRender - done) / rate : 0;
+        const pct = ((done / framesToRender) * 100).toFixed(1);
+        console.log(
+          `[paintline3d] frame ${done}/${framesToRender} (${pct}%) | ${rate.toFixed(2)} fps | elapsed ${formatDuration(elapsed)} | ETA ${formatDuration(eta)}`
+        );
+      }
     }
 
     if (PREVIEW_ONLY) return;
 
-    fs.mkdirSync(path.dirname(outVideo), { recursive: true });
-    const ffmpegBin = findFfmpeg();
-    const baseInputArgs = [
-      '-y',
-      '-framerate', String(info.fps),
-      '-i', path.join(FRAMES_DIR, `frame_%04d.${ext}`),
-    ];
-    let encodedWithGpu = false;
-    if (!FORCE_CPU) {
-      try {
-        console.log('[paintline3d] encoding video with GPU (h264_nvenc, high quality)...');
-        await run(ffmpegBin, [
-          ...baseInputArgs,
-          '-c:v', 'h264_nvenc',
-          '-preset', 'p5',
-          '-cq', '16',
-          '-profile:v', 'high',
-          '-pix_fmt', 'yuv420p',
-          '-movflags', '+faststart',
-          outVideo,
-        ]);
-        encodedWithGpu = true;
-      } catch (err) {
-        if (err && err.code === 'ENOENT') throw err;
-        console.warn('[paintline3d] h264_nvenc unavailable, falling back to CPU (libx264)');
-      }
+    ffmpegProc.stdin.end();
+    await ffmpegDone;
+    const totalSec = (Date.now() - started) / 1000;
+    const sizeMb = (fs.statSync(outVideo).size / 1024 / 1024).toFixed(1);
+    console.log(`[paintline3d] video   -> ${path.relative(ROOT, outVideo)} (${sizeMb} MB, ${formatDuration(totalSec)})`);
+  } catch (err) {
+    if (ffmpegProc && !ffmpegProc.killed) {
+      ffmpegProc.stdin.destroy();
+      ffmpegProc.kill('SIGKILL');
     }
-    if (!encodedWithGpu) {
-      console.log('[paintline3d] encoding video with CPU (libx264, high quality)...');
-      await run(ffmpegBin, [
-        ...baseInputArgs,
-        '-c:v', 'libx264',
-        '-preset', 'slow',
-        '-crf', '16',
-        '-profile:v', 'high',
-        '-pix_fmt', 'yuv420p',
-        '-movflags', '+faststart',
-        outVideo,
-      ]);
-    }
-    console.log(`[paintline3d] video   -> ${path.relative(ROOT, outVideo)} (${(fs.statSync(outVideo).size / 1024 / 1024).toFixed(1)} MB)`);
+    throw err;
   } finally {
     await browser.close();
   }
@@ -385,7 +493,7 @@ async function main() {
       ];
       for (let idx = 0; idx < cams.length; idx++) {
         const c = cams[idx];
-        clearFrames();
+        if (KEEP_FRAMES) clearFrames();
         const q = new URLSearchParams(buildQueryFromOptions());
         q.set('preset', c.preset);
         q.set('pos', c.pos.join(','));
@@ -399,7 +507,7 @@ async function main() {
         await renderPass({ port, query: q.toString(), outVideo, previewPath, viewport });
       }
     } else {
-      clearFrames();
+      if (KEEP_FRAMES) clearFrames();
       const query = buildQueryFromOptions();
       console.log(`[paintline3d] server on http://127.0.0.1:${port} (${query || 'default camera'})`);
       const outVideo = outArg
