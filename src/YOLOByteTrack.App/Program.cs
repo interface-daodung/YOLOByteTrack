@@ -712,7 +712,7 @@ try
                 runDetections += detections.Count + (detections2?.Count ?? 0);
 
                 int frameStep = modeSnapshot == "video" && lastProcessedFrameIdx >= 0
-                    ? (int)Math.Clamp(frameIdx - lastProcessedFrameIdx, 1, 10)
+                    ? (int)Math.Clamp(frameIdx - lastProcessedFrameIdx, 1, 30)
                     : 1;
                 lastProcessedFrameIdx = frameIdx;
 

@@ -17,6 +17,9 @@ public sealed class RenderOptions
     public bool ShowFiltered { get; init; }
 
     public IReadOnlyList<DetectionResult>? FilteredDetections { get; init; }
+
+    /// <summary>Tỉ lệ scale tọa độ (previewWidth / origWidth) khi vẽ trên ảnh đã thu nhỏ để giảm tải CPU.</summary>
+    public float CoordScale { get; init; } = 1f;
 }
 
 /// <summary>Bản sao bất biến của thông tin track dùng để vẽ trên luồng render nền.</summary>
@@ -81,6 +84,7 @@ public static class FrameRenderer
     {
         options ??= new RenderOptions();
         trailList ??= [];
+        float s = options.CoordScale > 0f ? options.CoordScale : 1f;
 
         // Vẽ vạch đếm ảo
         if (options.ShowLine)
@@ -105,14 +109,14 @@ public static class FrameRenderer
             int thickness = Math.Max(1, trailSettings?.Thickness ?? 2);
             foreach (var trail in trailList)
             {
-                DrawTrail(frame, trail, thickness);
+                DrawTrail(frame, trail, thickness, s);
             }
         }
 
         // Detection bị lọc (nằm lọt trong box lớn): vẽ màu cam để chẩn đoán khi bật tùy chọn.
         if (options.ShowFiltered && options.FilteredDetections is { Count: > 0 } filtered)
         {
-            DrawFiltered(frame, filtered);
+            DrawFiltered(frame, filtered, s);
         }
 
         var distanceById = trailEnabled && (trailSettings?.ShowDistance ?? true)
@@ -125,11 +129,11 @@ public static class FrameRenderer
             foreach (var track in tracks)
             {
                 var box = track.BoundingBox;
-                var rect = new Rect((int)box.X, (int)box.Y, (int)box.Width, (int)box.Height);
+                var rect = new Rect((int)(box.X * s), (int)(box.Y * s), Math.Max(1, (int)(box.Width * s)), Math.Max(1, (int)(box.Height * s)));
                 var color = new Scalar(0, 220, 0);
 
                 Cv2.Rectangle(frame, rect, color, 2);
-                Cv2.Circle(frame, new Point((int)track.Center.X, (int)track.Center.Y), 4, new Scalar(0, 0, 255), -1);
+                Cv2.Circle(frame, new Point((int)(track.Center.X * s), (int)(track.Center.Y * s)), 3, new Scalar(0, 0, 255), -1);
 
                 string label = $"#{track.TrackId} {track.ClassName} {track.Confidence:P0}";
                 if (distanceById is not null && distanceById.TryGetValue(track.TrackId, out double distance))
@@ -140,11 +144,11 @@ public static class FrameRenderer
                 Cv2.PutText(
                     frame,
                     label,
-                    new Point(rect.X, Math.Max(20, rect.Y - 8)),
+                    new Point(rect.X, Math.Max(16, rect.Y - 6)),
                     HersheyFonts.HersheySimplex,
-                    0.55,
+                    s < 0.8f ? 0.42 : 0.55,
                     color,
-                    2);
+                    s < 0.8f ? 1 : 2);
             }
         }
 
@@ -172,27 +176,27 @@ public static class FrameRenderer
     }
 
     /// <summary>Vẽ các box bị lọc (nằm lọt trong box lớn) bằng nét cam, nhãn "LOC".</summary>
-    private static void DrawFiltered(Mat frame, IReadOnlyList<DetectionResult> filtered)
+    private static void DrawFiltered(Mat frame, IReadOnlyList<DetectionResult> filtered, float s)
     {
         var color = new Scalar(0, 165, 255);
         foreach (var det in filtered)
         {
             var box = det.BoundingBox;
-            var rect = new Rect((int)box.X, (int)box.Y, (int)box.Width, (int)box.Height);
-            Cv2.Rectangle(frame, rect, color, 1, LineTypes.AntiAlias);
+            var rect = new Rect((int)(box.X * s), (int)(box.Y * s), Math.Max(1, (int)(box.Width * s)), Math.Max(1, (int)(box.Height * s)));
+            Cv2.Rectangle(frame, rect, color, 1, LineTypes.Link8);
             Cv2.PutText(
                 frame,
                 $"LOC {det.ClassName} {det.Confidence:P0}",
                 new Point(rect.X, Math.Max(14, rect.Y - 4)),
                 HersheyFonts.HersheySimplex,
-                0.4,
+                0.38,
                 color,
                 1,
-                LineTypes.AntiAlias);
+                LineTypes.Link8);
         }
     }
 
-    private static void DrawTrail(Mat frame, TrackTrail trail, int thickness)
+    private static void DrawTrail(Mat frame, TrackTrail trail, int thickness, float s)
     {
         var points = trail.Points;
         if (points.Count < 2)
@@ -210,12 +214,12 @@ public static class FrameRenderer
             double fade = 0.35 + 0.65 * t;
             var color = new Scalar(b * fade, g * fade, r * fade);
             int segmentThickness = t > 0.7 ? thickness + 1 : thickness;
-            Cv2.Line(frame, ToPoint(points[i - 1]), ToPoint(points[i]), color, segmentThickness, LineTypes.AntiAlias);
+            Cv2.Line(frame, ToPoint(points[i - 1], s), ToPoint(points[i], s), color, segmentThickness, LineTypes.Link8);
         }
 
         // Đánh dấu điểm bắt đầu của vệt.
-        Cv2.Circle(frame, ToPoint(points[0]), 3, new Scalar(b, g, r), -1, LineTypes.AntiAlias);
+        Cv2.Circle(frame, ToPoint(points[0], s), 2, new Scalar(b, g, r), -1, LineTypes.Link8);
     }
 
-    private static Point ToPoint(Point2f p) => new((int)Math.Round(p.X), (int)Math.Round(p.Y));
+    private static Point ToPoint(Point2f p, float s) => new((int)Math.Round(p.X * s), (int)Math.Round(p.Y * s));
 }

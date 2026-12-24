@@ -42,7 +42,7 @@ public sealed class ByteTracker
 
     public List<STrack> Update(IReadOnlyList<DetectionResult> detections, int frameStep = 1)
     {
-        int step = Math.Clamp(frameStep, 1, 10);
+        int step = Math.Clamp(frameStep, 1, 30);
         _frameId += step;
 
         var highDets = new List<DetectionResult>();
@@ -221,8 +221,8 @@ public sealed class ByteTracker
             var a = tracks[t].BoundingBox;
             var ac = tracks[t].Center;
             // Siết ngưỡng khoảng cách cho Track đang hoạt động (0.65) và nới nhẹ cho Lost track (0.78)
-            // + bù nhẹ theo số frame skip (RT-skip) để chống đứt ID khi rớt frame mà vẫn bắt buộc cùng lớp.
-            float skipBonus = Math.Min(0.28f, (Math.Clamp(frameStep, 1, 10) - 1) * 0.05f);
+            // + bù theo số frame skip (RT-skip) để chống đứt ID khi rớt frame mà vẫn bắt buộc cùng lớp.
+            float skipBonus = Math.Min(0.65f, (Math.Clamp(frameStep, 1, 30) - 1) * 0.05f);
             float mult = (tracks[t].State == TrackState.Lost ? 0.78f : 0.65f) + skipBonus;
             float tolerance = Math.Max(a.Width, a.Height) * mult;
 

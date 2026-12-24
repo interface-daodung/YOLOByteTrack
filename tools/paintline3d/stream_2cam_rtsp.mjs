@@ -1,8 +1,8 @@
 // Real-time 2-camera opposite RTSP simulator for the hanging paintline 3D scene.
 //
 // 1. Ensures both synchronized videos exist (renders via render.mjs if missing):
-//    - data/paint_conveyor_cam1.mp4  (front_line:       pos=[-0.293, 1.75, -1.963], target=[0, 1.54, 0], fov=42)
-//    - data/paint_conveyor_cam2.mp4  (front_line_close: pos=[0, 1.58, 1.9],         target=[0, 1.58, 0], fov=42)
+//    - data/paint_conveyor_real_cam1.mp4  (front_line:       pos=[-0.293, 1.75, -1.963], target=[0, 1.54, 0], fov=42)
+//    - data/paint_conveyor_real_cam2.mp4  (front_line_close: pos=[0, 1.58, 1.9],         target=[0, 1.58, 0], fov=42)
 // 2. Publishes BOTH streams simultaneously via ffmpeg to MediaMTX on port 554:
 //    - rtsp://127.0.0.1:554/front_line
 //    - rtsp://127.0.0.1:554/front_line_close
@@ -52,7 +52,7 @@ const DURATION = NUM_CLUSTERS * SECONDS_PER_CLUSTER;
 
 const CAM1 = {
   id: 'front_line',
-  video: path.join(ROOT, 'data', 'paint_conveyor_cam1.mp4'),
+  video: path.join(ROOT, 'data', 'paint_conveyor_real_cam1.mp4'),
   pos: '-0.293,1.75,-1.963',
   target: '0,1.54,0',
   fov: '42',
@@ -62,7 +62,7 @@ const CAM1 = {
 
 const CAM2 = {
   id: 'front_line_close',
-  video: path.join(ROOT, 'data', 'paint_conveyor_cam2.mp4'),
+  video: path.join(ROOT, 'data', 'paint_conveyor_real_cam2.mp4'),
   pos: '0,1.58,1.9',
   target: '0,1.58,0',
   fov: '42',

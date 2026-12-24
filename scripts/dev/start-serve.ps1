@@ -23,11 +23,11 @@ if (Stop-SavedProcess 'app') {
 }
 
 $projectDir = Join-Path $Root 'src\YOLOByteTrack.App'
-$exePath = Join-Path $projectDir 'bin\Debug\net8.0\YOLOByteTrack.App.exe'
+$exePath = Join-Path $projectDir 'bin\Release\net8.0\YOLOByteTrack.App.exe'
 
 if (-not $NoBuild) {
-    Write-Step 'Building YOLOByteTrack.App'
-    & dotnet build (Join-Path $projectDir 'YOLOByteTrack.App.csproj') -c Debug -v quiet | Out-Null
+    Write-Step 'Building YOLOByteTrack.App (Release)'
+    & dotnet build (Join-Path $projectDir 'YOLOByteTrack.App.csproj') -c Release -v quiet | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'dotnet build failed' }
 }
 

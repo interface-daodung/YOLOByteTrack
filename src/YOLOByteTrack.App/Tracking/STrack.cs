@@ -69,7 +69,7 @@ public sealed class STrack
 
     public void Predict(int steps = 1)
     {
-        int n = Math.Clamp(steps, 1, 10);
+        int n = Math.Clamp(steps, 1, 30);
         if (State != TrackState.Tracked)
         {
             float decay = MathF.Pow(0.92f, n);
