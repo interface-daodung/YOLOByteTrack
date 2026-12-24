@@ -11,7 +11,7 @@ MOTO_DATASET := 800
 DASHBOARD_URL ?= http://127.0.0.1:8090/
 
 .DEFAULT_GOAL := help
-.PHONY: help setup models build up down stream serve status logs web ip-alias ip-alias-remove \
+.PHONY: help setup models build up down stream serve status logs web onl ip-alias ip-alias-remove \
         paintline-view paintline-render \
         moto-dataset train-moto label-moto-video eval-moto clean
 
@@ -23,6 +23,7 @@ help:
 	@echo   make down          Stop every demo process
 	@echo   make status        Show processes, ports and live counters
 	@echo   make web           Open the dashboard in the browser
+	@echo   make onl           Public HTTPS tunnel to dashboard only (RTSP stays local)
 	@echo   make logs          Follow the app + camera logs
 	@echo.
 	@echo   make setup         Install/download everything needed (venv+hf, MediaMTX, video, models, build)
@@ -75,6 +76,9 @@ logs:
 
 web:
 	$(PS) scripts/dev/open-dashboard.ps1
+
+onl:
+	$(PS) scripts/dev/online.ps1 -DashboardUrl "$(DASHBOARD_URL)"
 
 ip-alias:
 	$(PS) scripts/dev/ip-alias.ps1

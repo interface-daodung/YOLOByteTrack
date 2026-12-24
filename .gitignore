@@ -30,6 +30,7 @@ rtsp-source.json
 tools/mediamtx/mediamtx.exe
 tools/mediamtx/auto.crt
 tools/mediamtx/auto.key
+tools/cloudflared/cloudflared.exe
 
 # ---- Generated media (video/ảnh render từ scene 3D) ----
 *.mp4

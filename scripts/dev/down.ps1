@@ -6,6 +6,7 @@ $stopped = $false
 if (Stop-SavedProcess 'app') { Write-Step 'Stopped counting app'; $stopped = $true }
 if (Stop-SavedProcess 'ffmpeg') { Write-Step 'Stopped ffmpeg publisher'; $stopped = $true }
 if (Stop-SavedProcess 'mediamtx') { Write-Step 'Stopped MediaMTX'; $stopped = $true }
+if (Stop-SavedProcess 'onl') { Write-Step 'Stopped public tunnel'; $stopped = $true }
 
 # Clean up stragglers that lost their PID (e.g. after a crash).
 $ffmpegs = Get-CimInstance Win32_Process -Filter "Name='ffmpeg.exe'" -ErrorAction SilentlyContinue |
