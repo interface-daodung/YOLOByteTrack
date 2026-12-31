@@ -4,6 +4,7 @@ public sealed class AppSettings
 {
     public VideoSourceSettings VideoSource { get; set; } = new();
     public ModelSettings Model { get; set; } = new();
+    public InferenceSettings Inference { get; set; } = new();
     public TrackerSettings Tracker { get; set; } = new();
     public CounterSettings Counter { get; set; } = new();
     public DisplaySettings Display { get; set; } = new();
@@ -38,18 +39,16 @@ public sealed class ModelSettings
     public int InputSize { get; set; } = 640;
     public float ConfidenceThreshold { get; set; } = 0.3f;
     public float IouThreshold { get; set; } = 0.45f;
+    /// <summary>
+    /// [Tương thích ngược] Cấu hình thiết bị / số luồng suy luận nên đặt trong mục "Inference"
+    /// (xem <see cref="InferenceSettings"/>). Các trường dưới đây vẫn được đọc nếu mục Inference để trống.
+    /// </summary>
     public bool UseGpu { get; set; } = false;
 
-    /// <summary>
-    /// Thiết bị suy luận chọn từ appsettings.json hoặc biến môi trường Model__Device:
-    /// "cpu", "vga", "igpu", "auto" hoặc rỗng (tự suy ra từ UseGpu / OpenVinoDevice).
-    /// </summary>
+    /// <summary>[Tương thích ngược] Xem <see cref="InferenceSettings.Device"/>.</summary>
     public string Device { get; set; } = string.Empty;
 
-    /// <summary>
-    /// Thiết bị cho OpenVINO Execution Provider: "CPU", "GPU", "AUTO", ... (rỗng = tắt).
-    /// Chỉ áp dụng khi build với -p:OnnxBackend=OpenVINO.
-    /// </summary>
+    /// <summary>[Tương thích ngược] Xem <see cref="InferenceSettings.OpenVinoDevice"/>.</summary>
     public string OpenVinoDevice { get; set; } = string.Empty;
     public string[] ClassNames { get; set; } =
     [
@@ -144,6 +143,11 @@ public sealed class CounterSettings
     /// "LeftToRight", "RightToLeft", "TopToBottom", "BottomToTop", or "Any"
     /// </summary>
     public string Direction { get; set; } = "LeftToRight";
+    /// <summary>
+    /// Số frame liên tiếp tối thiểu track phải được quan sát trước khi được phép đếm khi cắt vạch
+    /// (lọc track ảo/nhảy ID sống ngắn 1-3 frame ngay trên vạch).
+    /// </summary>
+    public int MinTrackHits { get; set; } = 1;
     public string LogCsvPath { get; set; } = "../../data/logs/counts.csv";
 }
 

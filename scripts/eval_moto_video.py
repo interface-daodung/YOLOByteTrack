@@ -87,7 +87,7 @@ def iou(a, b):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--onnx", default="models/yoloSmoto.onnx")
+    ap.add_argument("--onnx", default="models/yolox_tiny_ultra_1000_100e.onnx")
     ap.add_argument("--video", default="data/paint_conveyor.mp4")
     ap.add_argument("--labels", default="data/moto_video_labels.json")
     ap.add_argument("--save-dir", default="data/eval_moto")

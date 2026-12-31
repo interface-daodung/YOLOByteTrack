@@ -52,7 +52,9 @@ public sealed class YoloOnnxDetector : IDisposable
     private readonly Mat _rgbMat = new();
     private (int W, int H, int PadX, int PadY) _lastPadKey = (-1, -1, -1, -1);
 
-    public YoloOnnxDetector(ModelSettings settings, ComputeDeviceInfo? targetDevice = null)
+    private readonly EffectiveInferenceSettings _effectiveInference;
+
+    public YoloOnnxDetector(ModelSettings settings, InferenceSettings? inference = null, ComputeDeviceInfo? targetDevice = null)
     {
         var modelPath = Path.GetFullPath(settings.OnnxPath);
         if (!File.Exists(modelPath))
@@ -62,8 +64,9 @@ public sealed class YoloOnnxDetector : IDisposable
                 modelPath);
         }
 
+        _effectiveInference = InferenceSettings.Resolve(settings, inference);
         (_session, _activeDeviceId, _activeDeviceKind, _activeDeviceName, _activeProvider) =
-            CreateSession(modelPath, settings, targetDevice);
+            CreateSession(modelPath, _effectiveInference, targetDevice);
         _inputName = _session.InputMetadata.Keys.FirstOrDefault(k =>
                 !k.Equals("scale_factor", StringComparison.OrdinalIgnoreCase)
                 && !k.Equals("orig_target_sizes", StringComparison.OrdinalIgnoreCase))
@@ -120,14 +123,9 @@ public sealed class YoloOnnxDetector : IDisposable
     }
 
     private static (InferenceSession Session, string DeviceId, string DeviceKind, string DeviceName, string Provider)
-        CreateSession(string modelPath, ModelSettings settings, ComputeDeviceInfo? targetDevice)
+        CreateSession(string modelPath, EffectiveInferenceSettings inference, ComputeDeviceInfo? targetDevice)
     {
-        var requestedKind = targetDevice?.Kind
-            ?? (settings.UseGpu
-                ? ComputeDeviceCatalog.VgaId
-                : string.Equals(settings.OpenVinoDevice?.Trim(), "GPU", StringComparison.OrdinalIgnoreCase)
-                    ? ComputeDeviceCatalog.IgpuId
-                    : ComputeDeviceCatalog.CpuId);
+        var requestedKind = targetDevice?.Kind ?? inference.Device;
         var requestedId = targetDevice?.Id ?? requestedKind;
         var cpuName = ComputeDeviceCatalog.GetCpuName();
         var requestedName = targetDevice?.Name ?? cpuName;
@@ -142,7 +140,7 @@ public sealed class YoloOnnxDetector : IDisposable
             {
                 using var dmlOptions = new SessionOptions
                 {
-                    GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
+                    GraphOptimizationLevel = MapGraphOptimization(inference.GraphOptimization),
                     ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
                     EnableMemoryPattern = false,
                 };
@@ -158,18 +156,8 @@ public sealed class YoloOnnxDetector : IDisposable
             }
         }
 
-        int cpuThreads = ComputeOptimalCpuThreads();
-        using var cpuOptions = new SessionOptions
-        {
-            GraphOptimizationLevel = GraphOptimizationLevel.ORT_ENABLE_ALL,
-            ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
-            IntraOpNumThreads = cpuThreads,
-            InterOpNumThreads = 1,
-            EnableCpuMemArena = true,
-            EnableMemoryPattern = true,
-        };
-        var cpuSession = new InferenceSession(modelPath, cpuOptions);
-        Console.WriteLine($"[INFO] ONNX Runtime: ORT CPU ({cpuThreads}/{Environment.ProcessorCount} luồng) · {cpuName}");
+        var cpuSession = new InferenceSession(modelPath, CreateCpuSessionOptions(inference));
+        LogCpuProvider(inference, cpuName);
         return (cpuSession, ComputeDeviceCatalog.CpuId, ComputeDeviceCatalog.CpuId, cpuName, "ORT CPU");
 #elif ONNXRUNTIME_OPENVINO
         string? ovDevice = null;
@@ -182,11 +170,11 @@ public sealed class YoloOnnxDetector : IDisposable
                 _ => "CPU",
             };
         }
-        else if (!string.IsNullOrWhiteSpace(settings.OpenVinoDevice))
+        else if (!string.IsNullOrWhiteSpace(inference.OpenVinoDevice))
         {
-            ovDevice = settings.OpenVinoDevice.Trim();
+            ovDevice = inference.OpenVinoDevice;
         }
-        else if (settings.UseGpu)
+        else if (inference.Device is ComputeDeviceCatalog.VgaId or ComputeDeviceCatalog.IgpuId or "auto")
         {
             ovDevice = "GPU";
         }
@@ -218,28 +206,49 @@ public sealed class YoloOnnxDetector : IDisposable
             }
         }
 
-        using var fallbackCpuOptions = new SessionOptions();
-        var fallbackSession = new InferenceSession(modelPath, fallbackCpuOptions);
-        Console.WriteLine($"[INFO] ONNX Runtime: ORT CPU · {cpuName}");
+        var fallbackSession = new InferenceSession(modelPath, CreateCpuSessionOptions(inference));
+        LogCpuProvider(inference, cpuName);
         return (fallbackSession, ComputeDeviceCatalog.CpuId, ComputeDeviceCatalog.CpuId, cpuName, "ORT CPU");
 #else
-        using var plainCpuOptions = new SessionOptions();
-        var plainSession = new InferenceSession(modelPath, plainCpuOptions);
-        Console.WriteLine($"[INFO] ONNX Runtime: ORT CPU · {cpuName}");
+        var plainSession = new InferenceSession(modelPath, CreateCpuSessionOptions(inference));
+        LogCpuProvider(inference, cpuName);
         return (plainSession, ComputeDeviceCatalog.CpuId, ComputeDeviceCatalog.CpuId, cpuName, "ORT CPU");
 #endif
+    }
+
+    private static SessionOptions CreateCpuSessionOptions(EffectiveInferenceSettings inference) => new()
+    {
+        GraphOptimizationLevel = MapGraphOptimization(inference.GraphOptimization),
+        ExecutionMode = ExecutionMode.ORT_SEQUENTIAL,
+        IntraOpNumThreads = inference.IntraOpThreads,
+        InterOpNumThreads = inference.InterOpThreads,
+        EnableCpuMemArena = inference.EnableCpuMemArena,
+        EnableMemoryPattern = inference.EnableMemoryPattern,
+    };
+
+    private static GraphOptimizationLevel MapGraphOptimization(string? value) => (value ?? "all").Trim().ToLowerInvariant() switch
+    {
+        "disable" or "none" or "off" => GraphOptimizationLevel.ORT_DISABLE_ALL,
+        "basic" => GraphOptimizationLevel.ORT_ENABLE_BASIC,
+        "extended" => GraphOptimizationLevel.ORT_ENABLE_EXTENDED,
+        _ => GraphOptimizationLevel.ORT_ENABLE_ALL,
+    };
+
+    private static void LogCpuProvider(EffectiveInferenceSettings inference, string cpuName)
+    {
+        Console.WriteLine(
+            $"[INFO] ONNX Runtime: ORT CPU ({inference.IntraOpThreads}/{inference.LogicalCores} luồng, {inference.ThreadSource}) · {cpuName}");
     }
 
     /// <summary>
     /// Số luồng nội bộ tối ưu cho ORT CPU: chừa lại ~1/3 luồng HyperThreading để tránh tranh chấp
     /// với luồng decode video, render MJPEG và Kestrel (đo thực tế trên i5-12400F: 8T nhanh hơn 12T ~20%).
     /// </summary>
-    public static int ComputeOptimalCpuThreads(int? logicalCores = null)
-    {
-        int cores = Math.Max(1, logicalCores ?? Environment.ProcessorCount);
-        if (cores <= 4) return cores;
-        return Math.Clamp((int)Math.Round(cores * 0.67), 2, Math.Max(2, cores - 1));
-    }
+    public static int ComputeOptimalCpuThreads(int? logicalCores = null) =>
+        InferenceSettings.ComputeOptimalCpuThreads(logicalCores);
+
+    /// <summary>Các thông số suy luận đã chuẩn hoá đang áp dụng cho detector này.</summary>
+    public EffectiveInferenceSettings EffectiveInference => _effectiveInference;
 
     /// <summary>Id thiết bị thực tế đang chạy inference (có thể là "cpu" nếu GPU fallback).</summary>
     public string ActiveDeviceId => _activeDeviceId;

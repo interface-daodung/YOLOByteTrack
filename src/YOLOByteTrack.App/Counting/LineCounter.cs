@@ -19,7 +19,7 @@ public sealed class LineCounter
     // được coi là một đối tượng bị nhảy TrackId ngay trên vạch.
     // Lưu ý: trên chùm treo 4 linh kiện cùng tầng (cùng độ cao Y), khoảng cách Y giữa các linh kiện có thể chỉ ~9-12px,
     // nên không được để DuplicateDistanceRatio quá lớn (0.025f = 18px cũ sẽ nuốt mất linh kiện hợp lệ!).
-    private static readonly TimeSpan DuplicateWindow = TimeSpan.FromMilliseconds(100);
+    private static readonly TimeSpan DuplicateWindow = TimeSpan.FromMilliseconds(250);
     private const float DuplicateDistanceRatio = 0.008f;
 
     private readonly CounterSettings _settings;
@@ -72,6 +72,7 @@ public sealed class LineCounter
                 ? frameIdx / videoFps
                 : nowWallSec;
             double dupWindowSec = DuplicateWindow.TotalSeconds;
+            int minHits = Math.Max(1, _settings.MinTrackHits);
             var activeIds = tracks.Select(t => t.TrackId).ToHashSet();
 
             foreach (var track in tracks)
@@ -84,7 +85,8 @@ public sealed class LineCounter
                         ? CheckCrossed(prevCenter.X, currentCenter.X, linePos, _direction, isVertical: true)
                         : CheckCrossed(prevCenter.Y, currentCenter.Y, linePos, _direction, isVertical: false);
 
-                    if (crossed)
+                    bool startupWarmup = frameIdx >= 0 && frameIdx < minHits * 2;
+                    if (crossed && (startupWarmup || track.Hits >= minHits))
                     {
                         var now = DateTime.Now;
                         string votedClass = string.IsNullOrWhiteSpace(track.VotedClassName)

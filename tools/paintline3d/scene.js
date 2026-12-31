@@ -1325,12 +1325,26 @@ function applyPaintToPart(root, paintHex, finishName = 'gloss') {
   });
 }
 
-// Một chùm treo = 2 tầng (trên/dưới), mỗi tầng 4 linh kiện CÙNG LOẠI móc tỏa ra
+function makeSeededRandom(seed = 20261230) {
+  let s = (Number(seed) >>> 0) || 1;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+// Một chùm treo = 2 tầng (trên/dưới), mỗi tầng 4 móc cố định tỏa ra
 // 4 hướng vuông góc quanh trục đứng (xoay lệch ~24° so với camera chính diện
 // để cả 4 hướng không che khuất nhau hoàn toàn và nhìn tự nhiên như ảnh nhà máy).
-function createCluster(classId, partPrototypes, paintHex, finishName = 'gloss') {
+// Khi layoutCfg.mode === 'irregular', khung móc GIỮ NGUYÊN 100% (chiều dài,
+// bán kính, độ cao, góc tay đòn, góc treo) và chỉ đổi số lượng mảnh + vị trí
+// ô móc được treo trên từng tầng (0..4 mảnh / tầng).
+function createCluster(classId, partPrototypes, paintHex, finishName = 'gloss', layoutCfg = null) {
   const cluster = new THREE.Group();
   const parts = [];
+  const isIrregular = layoutCfg && layoutCfg.mode === 'irregular';
+  const rand = isIrregular ? layoutCfg.rand : null;
+  const tierCounts = [];
 
   const trolleyMat = new THREE.MeshStandardMaterial({ color: 0x33383d, roughness: 0.4, metalness: 0.7 });
   const wrapMat = new THREE.MeshStandardMaterial({ color: 0xdce1e5, roughness: 0.65, metalness: 0.12 });
@@ -1362,10 +1376,45 @@ function createCluster(classId, partPrototypes, paintHex, finishName = 'gloss') 
     { barY: CLUSTER_LOWER_BAR_Y, partY: CLUSTER_PART_LO_Y, angleOffset: 0.12 },
   ];
 
-  for (const tier of tiers) {
+  // Chỉ chọn số lượng mảnh (0..4) và các ô móc nào được treo trên khung 4 hướng cố định.
+  const plannedCounts = isIrregular ? (() => {
+    const pickCount = () => {
+      const r = rand();
+      if (r < 0.10) return 0; // tầng trống hoàn toàn
+      if (r < 0.32) return 1;
+      if (r < 0.58) return 2;
+      if (r < 0.84) return 3;
+      return 4;
+    };
+    let c0 = pickCount();
+    let c1 = pickCount();
+    if (c0 + c1 === 0) c0 = 1 + Math.floor(rand() * 3);
+    if (c0 === PARTS_PER_TIER && c1 === PARTS_PER_TIER) {
+      c1 = 1 + Math.floor(rand() * 3); // tránh trùng đúng 4+4 đồng nhất
+    }
+    return [c0, c1];
+  })() : [PARTS_PER_TIER, PARTS_PER_TIER];
+
+  for (let tIdx = 0; tIdx < tiers.length; tIdx++) {
+    const tier = tiers[tIdx];
     const barYLocal = tier.barY - 2.55;
     const partYLocal = tier.partY - 2.55;
     const dropLen = Math.max(0.06, tier.barY - (tier.partY + 0.08));
+    const count = plannedCounts[tIdx];
+    tierCounts.push(count);
+
+    // Xáo trộn các ô móc [0, 1, 2, 3] để chọn ngẫu nhiên `count` vị trí đặt mảnh
+    const occupied = new Set();
+    if (isIrregular) {
+      const slots = Array.from({ length: PARTS_PER_TIER }, (_, i) => i);
+      for (let i = slots.length - 1; i > 0; i--) {
+        const j = Math.floor(rand() * (i + 1));
+        [slots[i], slots[j]] = [slots[j], slots[i]];
+      }
+      for (let i = 0; i < count; i++) occupied.add(slots[i]);
+    } else {
+      for (let i = 0; i < PARTS_PER_TIER; i++) occupied.add(i);
+    }
 
     for (let idx = 0; idx < PARTS_PER_TIER; idx++) {
       const angle = baseAngle + tier.angleOffset + idx * (Math.PI / 2);
@@ -1374,19 +1423,19 @@ function createCluster(classId, partPrototypes, paintHex, finishName = 'gloss') 
       const hx = dirX * CLUSTER_RADIUS;
       const hz = dirZ * CLUSTER_RADIUS;
 
-      // Tay đòn ngang tỏa ra từ trục đứng
+      // Tay đòn ngang tỏa ra từ trục đứng (giữ nguyên độ dài & góc)
       const arm = new THREE.Mesh(new THREE.CylinderGeometry(0.007, 0.007, CLUSTER_RADIUS, 8), wireMat);
       arm.position.set(hx * 0.5, barYLocal, hz * 0.5);
       arm.quaternion.setFromUnitVectors(upVec, new THREE.Vector3(dirX, 0, dirZ));
       arm.castShadow = true;
       hanger.add(arm);
 
-      // Móc treo thẳng đứng từ đầu tay đòn xuống linh kiện
+      // Móc treo thẳng đứng từ đầu tay đòn xuống linh kiện (giữ nguyên độ dài)
       const drop = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, dropLen, 8), wireMat);
       drop.position.set(hx, barYLocal - dropLen / 2, hz);
       hanger.add(drop);
 
-      if (!proto) continue;
+      if (!occupied.has(idx) || !proto) continue;
       const part = proto.clone(true);
       part.userData.classId = classId;
       part.userData.className = PART_FILES[classId].name;
@@ -1413,6 +1462,7 @@ function createCluster(classId, partPrototypes, paintHex, finishName = 'gloss') 
   cluster.userData.hanger = hanger;
   cluster.userData.parts = parts;
   cluster.userData.classId = classId;
+  cluster.userData.tierCounts = tierCounts;
   return cluster;
 }
 
@@ -1575,8 +1625,11 @@ export async function init(canvas, opts = {}) {
   const partPrototypes = await loadAllPartPrototypes(maxAniso);
 
   const racks = [];
+  const manifest = [];
   let activePalette = opts.palette || 'cream';
   let activeFinish = paintFinish;
+  const layoutMode = opts.layout || 'standard';
+  const layoutSeed = opts.seed != null && Number.isFinite(Number(opts.seed)) ? Number(opts.seed) : 20261230;
 
   // paletteSpec: a palette name ('cream' | 'pearl' | 'mixed') or an explicit
   // array of CSS hex colors (used by the synthetic dataset renderer).
@@ -1588,18 +1641,30 @@ export async function init(canvas, opts = {}) {
       disposeClusterMaterials(r);
     }
     racks.length = 0;
+    manifest.length = 0;
     const colors = Array.isArray(paletteSpec)
       ? paletteSpec.map((c) => (typeof c === 'number' ? c : parseInt(String(c).replace('#', ''), 16)))
       : PAINT_PALETTES[paletteSpec] || PAINT_PALETTES.cream;
 
+    const layoutCfg = layoutMode === 'irregular'
+      ? { mode: 'irregular', seed: layoutSeed, rand: makeSeededRandom(layoutSeed) }
+      : { mode: 'standard' };
+
     for (let i = 0; i < NUM_CLUSTERS; i++) {
       const classId = CLUSTER_SEQUENCE[i];
       const paintHex = colors[i % colors.length];
-      const rack = createCluster(classId, partPrototypes, paintHex, activeFinish);
+      const rack = createCluster(classId, partPrototypes, paintHex, activeFinish, layoutCfg);
       rack.userData.baseX = -WRAP / 2 + i * RACK_SPACING;
       rack.userData.phase = i * 0.85;
       scene.add(rack);
       racks.push(rack);
+      manifest.push({
+        rackIndex: i,
+        classId,
+        className: PART_FILES[classId].name,
+        tierCounts: rack.userData.tierCounts,
+        total: rack.userData.parts.length,
+      });
     }
   };
 
@@ -1715,7 +1780,7 @@ export async function init(canvas, opts = {}) {
     return out;
   }
 
-  function renderAt(t) {
+  function updateAt(t) {
     // Đi đúng 1 vòng WRAP mỗi loop -> frame cuối nối liền frame đầu (loop kín).
     const travel = ((t % activeDuration) / activeDuration) * WRAP;
     for (const rack of racks) {
@@ -1731,6 +1796,10 @@ export async function init(canvas, opts = {}) {
         rack.userData.hanger.rotation.x = Math.cos((t / activeDuration) * Math.PI * 2 + phase * 1.3) * 0.010;
       }
     }
+  }
+
+  function renderAt(t) {
+    updateAt(t);
     postfx.render(t);
   }
 
@@ -1759,11 +1828,16 @@ export async function init(canvas, opts = {}) {
     frames: activeFrames,
     wrap: WRAP,
     speed: WRAP / activeDuration,
+    layout: layoutMode,
+    seed: layoutSeed,
+    manifest,
+    totalParts: manifest.reduce((sum, m) => sum + m.total, 0),
     canvas,
     scene,
     renderer,
     camera,
     cameraTarget,
+    updateAt,
     renderAt,
     setCamera,
     setPalette: (paletteSpec) => rebuildRacks(paletteSpec, activeFinish),

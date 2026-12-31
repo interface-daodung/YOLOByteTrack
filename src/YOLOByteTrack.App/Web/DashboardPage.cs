@@ -493,6 +493,7 @@ public static class DashboardPage
         <h2>Đối chiếu đáp án 3D &amp; Benchmark <span class="head-note">2 mắt đối diện</span></h2>
         <div class="mode-switch" role="group" aria-label="Chế độ nguồn video">
           <button id="modeVideoBtn" class="mode-btn" type="button">Video Benchmark</button>
+          <button id="modeBottleBtn" class="mode-btn" type="button" title="Chuyển sang video demo dây chuyền chai vuông (bottle_conveyor.mp4, GT 11 chai/vòng)">Demo Chai Vuông</button>
           <button id="modeRtspBtn" class="mode-btn" type="button">RTSP Live</button>
         </div>
       </div>
@@ -627,6 +628,11 @@ public static class DashboardPage
         <div class="device-grid" id="device-grid">
           <p class="empty">Đang dò phần cứng CPU / VGA / iGPU…</p>
         </div>
+        <div style="display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap;">
+          <button id="machine-check-btn" class="ghost" type="button" title="Đọc CPU/RAM/GPU, cấu hình suy luận và gợi ý tối ưu">Kiểm tra máy</button>
+          <span class="hint" id="machine-summary"></span>
+        </div>
+        <pre class="hint" id="machine-report" style="display:none;white-space:pre-wrap;margin:8px 0 0;line-height:1.45;"></pre>
         <p class="hint source-msg cfg-msg" id="device-msg">Đổi giữa CPU, VGA và iGPU ngay lúc chạy để so sánh tốc độ.</p>
       </div>
     </section>
@@ -635,7 +641,7 @@ public static class DashboardPage
       <div class="card-head"><h2>Đổi link RTSP</h2><span class="hint" id="source-type">–</span></div>
       <form class="source-form" id="source-form" autocomplete="off">
         <input id="rtsp-url" type="text" inputmode="url" spellcheck="false"
-               placeholder="rtsp://admin:123456@192.168.1.100:554/stream" aria-label="Link RTSP mới">
+               placeholder="rtsp://admin:admin123@192.168.1.108:554/cam/realmonitor?channel=1&subtype=0" aria-label="Link RTSP mới">
         <button id="apply-source" type="submit">Đổi link</button>
       </form>
       <p class="hint source-msg" id="source-msg">Dán link RTSP mới rồi bấm Đổi link, không cần khởi động lại app.</p>
@@ -661,7 +667,7 @@ public static class DashboardPage
 </main>
 
 <footer>
-  <span>API: <code>/api/stats</code> · <code>/stream.mjpg</code> · <a href="/view" target="_blank" rel="noopener">xem stream thô</a> · <code>POST /api/reset</code> · <code>POST /api/source</code> · <code>/api/models</code> · <code>/api/devices</code> · <code>/api/config</code></span>
+  <span>API: <code>/api/stats</code> · <code>/stream.mjpg</code> · <a href="/view" target="_blank" rel="noopener">xem stream thô</a> · <code>POST /api/reset</code> · <code>POST /api/source</code> · <code>/api/models</code> · <code>/api/devices</code> · <code>/api/machine</code> · <code>/api/config</code></span>
   <span id="updated">–</span>
 </footer>
 
@@ -842,8 +848,10 @@ public static class DashboardPage
     // Badge LIVE/OFFLINE ở góc dưới bên trái: dựa trên khung hình mới + kết quả ping camera.
     const camOnline = s.cameraOnline !== undefined ? !!s.cameraOnline : online;
     const isDualVideo = s.mode === 'video';
+    const isBottleMode = s.mode === 'bottle';
+    const isLoopMode = isDualVideo || isBottleMode;
     liveBadge.classList.toggle('offline', !camOnline);
-    liveBadge.textContent = camOnline ? (isDualVideo ? 'SYNC · CAM 1' : 'LIVE · CAM 1') : 'OFFLINE';
+    liveBadge.textContent = camOnline ? (isBottleMode ? 'SYNC · BOTTLE' : (isDualVideo ? 'SYNC · CAM 1' : 'LIVE · CAM 1')) : 'OFFLINE';
     if (s.pingTarget) {
       liveBadge.title = 'Ping ' + s.pingTarget + ': ' +
         (s.pingOk === true ? (s.pingMs != null ? s.pingMs + ' ms' : 'OK')
@@ -889,7 +897,7 @@ public static class DashboardPage
     if (s.mode && !modeBusy && typeof applyModeUi === 'function') {
       applyModeUi(s.mode, false);
     }
-    if (typeof bmRealTimeChk !== 'undefined' && bmRealTimeChk && typeof s.realTimePacing === 'boolean' && !batchWasRunning && isDualVideo) {
+    if (typeof bmRealTimeChk !== 'undefined' && bmRealTimeChk && typeof s.realTimePacing === 'boolean' && !batchWasRunning && isLoopMode) {
       bmRealTimeChk.checked = s.realTimePacing;
     }
 
@@ -903,7 +911,7 @@ public static class DashboardPage
     const dualTag = $('dualCountsTag');
     if (dualTag) dualTag.style.display = isDualVideo ? 'inline-flex' : 'none';
     const pacingTag = $('pacingTag');
-    if (pacingTag) pacingTag.style.display = isDualVideo ? 'inline-flex' : 'none';
+    if (pacingTag) pacingTag.style.display = isLoopMode ? 'inline-flex' : 'none';
     const avgInfer = Number(s.avgInferMs || 0);
     if ($('skipPctVal')) $('skipPctVal').textContent = (Number(s.skipPct || 0)).toFixed(1) + '%';
     if ($('inferMsVal')) $('inferMsVal').textContent = avgInfer.toFixed(0) + 'ms';
@@ -914,7 +922,7 @@ public static class DashboardPage
     if ($('totalIdsVal')) $('totalIdsVal').textContent = fmt((s.cam1Ids || 0) + (s.cam2Ids || 0));
 
     // Đồng bộ Ground Truth & tiến độ vòng lặp ngay từ /api/stats (tránh gọi thêm /api/ground-truth trùng lặp).
-    if (isDualVideo) {
+    if (isLoopMode) {
       latestGt = Number(s.groundTruth || 0);
       window.__gtByClass = s.groundTruthByClass || {};
       if (gtEl) gtEl.textContent = fmt(latestGt);
@@ -1251,6 +1259,58 @@ public static class DashboardPage
     }
   }
 
+  // --- Kiểm tra trạng thái máy (CPU/RAM/GPU/backend) + gợi ý tối ưu ---
+  const machineBtn = $('machine-check-btn');
+  const machineSummary = $('machine-summary');
+  const machineReport = $('machine-report');
+  if (machineBtn) {
+    machineBtn.addEventListener('click', async function () {
+      machineBtn.disabled = true;
+      if (machineSummary) machineSummary.textContent = 'Đang kiểm tra máy…';
+      try {
+        const res = await fetch('/api/machine', { cache: 'no-store' });
+        let data = {};
+        try { data = await res.json(); } catch (err) { data = {}; }
+        if (!res.ok || !data.ok || !data.machine) {
+          throw new Error(data.error || ('HTTP ' + res.status));
+        }
+        const m = data.machine;
+        const inf = m.inference || {};
+        const gb = m.totalMemoryBytes ? (m.totalMemoryBytes / 1073741824).toFixed(1) + ' GB' : '—';
+        const lines = [];
+        lines.push('Hệ điều hành: ' + (m.os || '—'));
+        lines.push('CPU: ' + (m.cpuName || '—') + ' (' + m.logicalCores + ' luồng logic)');
+        lines.push('RAM: ' + gb + ' · Backend: ' + (m.backend || '—'));
+        lines.push('Thiết bị:');
+        (m.devices || []).forEach(function (d) {
+          const st = d.available ? ('sẵn sàng · ' + (d.detail || '')) : ('không khả dụng · ' + (d.unavailableReason || ''));
+          lines.push('  - ' + d.label + ' (' + d.id + '): ' + d.name + ' — ' + st);
+        });
+        lines.push('Cấu hình suy luận: Device=' + (inf.device || '(trống → cpu)') +
+          ' · IntraOpThreads=' + inf.intraOpThreads + '/' + inf.logicalCores + ' (' + inf.threadSource + ')' +
+          ' · Graph=' + inf.graphOptimization);
+        if (m.activeDeviceId) {
+          lines.push('Đang chạy: ' + m.activeDeviceId + ' · ' + (m.activeProvider || '—'));
+        }
+        if ((m.recommendations || []).length) {
+          lines.push('Gợi ý:');
+          m.recommendations.forEach(function (tip) { lines.push('  - ' + tip); });
+        }
+        if (machineReport) {
+          machineReport.textContent = lines.join('\n');
+          machineReport.style.display = 'block';
+        }
+        if (machineSummary) machineSummary.textContent = (m.backend || '') + ' · ' + m.logicalCores + ' luồng · ' + gb;
+        setDeviceMsg('Đã kiểm tra máy. Chạy app với --probe để đo nhanh từng thiết bị/số luồng.', 'ok');
+      } catch (err) {
+        if (machineSummary) machineSummary.textContent = '';
+        setDeviceMsg(err && err.message ? err.message : 'Không kiểm tra được trạng thái máy.', 'err');
+      } finally {
+        machineBtn.disabled = false;
+      }
+    });
+  }
+
   $('reset').addEventListener('click', async function () {
     if (!confirm('Đặt lại toàn bộ số đếm về 0?')) {
       return;
@@ -1407,7 +1467,7 @@ public static class DashboardPage
     clearTimeout(statsTimer);
     statsTimer = setTimeout(async function () {
       await refresh();
-      if (currentMode !== 'video') {
+      if (currentMode !== 'video' && currentMode !== 'bottle') {
         await refreshGroundTruth();
       }
       scheduleStatsPoll();
@@ -1436,7 +1496,7 @@ public static class DashboardPage
     if (img.complete && img.naturalWidth === 0) {
       reloadStream();
     }
-    if (cam2Img && cam2Img.complete && cam2Img.naturalWidth === 0 && currentMode) {
+    if (cam2Img && cam2Img.complete && cam2Img.naturalWidth === 0 && currentMode && currentMode !== 'bottle') {
       loadCam2ForMode(currentMode);
     }
   }, 4000);
@@ -1452,6 +1512,7 @@ public static class DashboardPage
   const cam2Input = $('cam2-url');
   const cam2Form = $('cam2-form');
   const modeVideoBtn = $('modeVideoBtn');
+  const modeBottleBtn = $('modeBottleBtn');
   const modeRtspBtn = $('modeRtspBtn');
   const modeMsg = $('mode-msg');
   const loopProgressTag = $('loopProgressTag');
@@ -1474,6 +1535,13 @@ public static class DashboardPage
     if (!cam2Img) return;
     if (mode === 'video') {
       cam2Img.src = '/cam2.mjpg?t=' + Date.now();
+    } else if (mode === 'bottle') {
+      cam2Img.removeAttribute('src');
+      cam2Img.classList.add('offline');
+      if (cam2Badge) {
+        cam2Badge.classList.add('offline');
+        cam2Badge.textContent = '1 CAM · BOTTLE DEMO';
+      }
     } else if (cam2RtspUrl) {
       cam2Img.src = '/raw.mjpg?src=' + encodeURIComponent(cam2RtspUrl) + '&t=' + Date.now();
     }
@@ -1483,10 +1551,15 @@ public static class DashboardPage
     const changed = currentMode !== mode;
     currentMode = mode;
     if (modeVideoBtn) modeVideoBtn.classList.toggle('active', mode === 'video');
+    if (modeBottleBtn) modeBottleBtn.classList.toggle('active', mode === 'bottle');
     if (modeRtspBtn) modeRtspBtn.classList.toggle('active', mode === 'rtsp');
     if (cam2Form) cam2Form.style.display = mode === 'rtsp' ? 'flex' : 'none';
-    if (loopProgressTag) loopProgressTag.style.display = mode === 'video' ? 'inline-flex' : 'none';
-    if ($('cam2-tag')) $('cam2-tag').textContent = mode === 'video' ? 'front_line_close · YOLO + ByteTrack' : 'front_line_close · Đối diện';
+    if (loopProgressTag) loopProgressTag.style.display = (mode === 'video' || mode === 'bottle') ? 'inline-flex' : 'none';
+    if ($('cam2-tag')) {
+      $('cam2-tag').textContent = mode === 'bottle'
+        ? 'Demo chai vuông chỉ dùng 1 cam'
+        : (mode === 'video' ? 'front_line_close · YOLO + ByteTrack' : 'front_line_close · Đối diện');
+    }
     if (changed || forceReloadCam2) {
       loadCam2ForMode(mode);
       if (changed) reloadStream();
@@ -1497,17 +1570,20 @@ public static class DashboardPage
     if (modeBusy || currentMode === targetMode) return;
     modeBusy = true;
     if (modeVideoBtn) modeVideoBtn.disabled = true;
+    if (modeBottleBtn) modeBottleBtn.disabled = true;
     if (modeRtspBtn) modeRtspBtn.disabled = true;
     setModeMsg(targetMode === 'video'
       ? 'Đang chuyển sang Video Benchmark đồng bộ (reset về frame 0)…'
-      : 'Đang kết nối sang chế độ RTSP Live…', '');
+      : (targetMode === 'bottle'
+        ? 'Đang chuyển sang Demo Chai Vuông (data/bottle_conveyor.mp4)…'
+        : 'Đang kết nối sang chế độ RTSP Live…'), '');
     try {
       const r = await fetch('/api/mode', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode: targetMode,
-          realTimePacing: targetMode === 'video' && bmRealTimeChk ? !!bmRealTimeChk.checked : undefined
+          realTimePacing: (targetMode === 'video' || targetMode === 'bottle') && bmRealTimeChk ? !!bmRealTimeChk.checked : undefined
         })
       });
       const d = await r.json();
@@ -1517,9 +1593,15 @@ public static class DashboardPage
       }
       window.__gtByClass = {};
       applyModeUi(d.mode, true);
-      setModeMsg(d.mode === 'video'
-        ? 'Đã bật Video Benchmark đồng bộ 2 cam (đáp án tính chính xác theo frame/loop time).'
-        : 'Đã bật chế độ RTSP Live.', 'ok');
+      if (d.warning) {
+        setModeMsg(d.warning, 'err');
+      } else {
+        setModeMsg(d.mode === 'video'
+          ? 'Đã bật Video Benchmark đồng bộ 2 cam (đáp án tính chính xác theo frame/loop time).'
+          : (d.mode === 'bottle'
+            ? 'Đã bật Demo Chai Vuông (GT từ data/bottle_video_labels.json · 11 chai/vòng).'
+            : 'Đã bật chế độ RTSP Live.'), 'ok');
+      }
       await refresh();
       await refreshGroundTruth();
     } catch (err) {
@@ -1527,11 +1609,13 @@ public static class DashboardPage
     } finally {
       modeBusy = false;
       if (modeVideoBtn) modeVideoBtn.disabled = false;
+      if (modeBottleBtn) modeBottleBtn.disabled = false;
       if (modeRtspBtn) modeRtspBtn.disabled = false;
     }
   }
 
   if (modeVideoBtn) modeVideoBtn.addEventListener('click', () => switchMode('video'));
+  if (modeBottleBtn) modeBottleBtn.addEventListener('click', () => switchMode('bottle'));
   if (modeRtspBtn) modeRtspBtn.addEventListener('click', () => switchMode('rtsp'));
 
   if (cam2Img) {
@@ -1544,8 +1628,11 @@ public static class DashboardPage
     });
     cam2Img.addEventListener('error', () => {
       cam2Img.classList.add('offline');
-      if (cam2Badge) { cam2Badge.classList.add('offline'); cam2Badge.textContent = 'CAM 2 · OFFLINE'; }
-      setTimeout(() => { if (currentMode) loadCam2ForMode(currentMode); }, 2500);
+      if (cam2Badge) {
+        cam2Badge.classList.add('offline');
+        cam2Badge.textContent = currentMode === 'bottle' ? '1 CAM · BOTTLE DEMO' : 'CAM 2 · OFFLINE';
+      }
+      setTimeout(() => { if (currentMode && currentMode !== 'bottle') loadCam2ForMode(currentMode); }, 2500);
     });
   }
 
@@ -1634,12 +1721,12 @@ public static class DashboardPage
 
   if (bmRealTimeChk) {
     bmRealTimeChk.addEventListener('change', async () => {
-      if (currentMode !== 'video' || modeBusy) return;
+      if ((currentMode !== 'video' && currentMode !== 'bottle') || modeBusy) return;
       try {
         const r = await fetch('/api/mode', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ mode: 'video', realTimePacing: bmRealTimeChk.checked })
+          body: JSON.stringify({ mode: currentMode, realTimePacing: bmRealTimeChk.checked })
         });
         const d = await r.json();
         if (r.ok && d.ok) {
@@ -1658,11 +1745,14 @@ public static class DashboardPage
       if (!r.ok) return;
       const d = await r.json();
       if (d.mode && !modeBusy) applyModeUi(d.mode, false);
-      if (bmRealTimeChk && typeof d.realTimePacing === 'boolean' && !batchWasRunning && d.mode === 'video') {
+      if (bmRealTimeChk && typeof d.realTimePacing === 'boolean' && !batchWasRunning && (d.mode === 'video' || d.mode === 'bottle')) {
         bmRealTimeChk.checked = d.realTimePacing;
       }
       if (modeVideoBtn && d.dualVideoAvailable === false) {
         modeVideoBtn.title = 'Chưa tìm thấy cặp video đồng bộ cam1/cam2 trong data/';
+      }
+      if (modeBottleBtn && d.bottleVideoAvailable === false) {
+        modeBottleBtn.title = 'Chưa tìm thấy file data/bottle_conveyor.mp4';
       }
     } catch {}
   }

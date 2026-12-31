@@ -25,6 +25,8 @@ const out = path.isAbsolute(outVal) ? outVal : path.resolve(ROOT, outVal);
 const presetName = argValue('--preset') || 'front_line';
 const fpsArg = argValue('--fps');
 const durationArg = argValue('--duration');
+const layoutArg = argValue('--layout') || 'standard';
+const seedArg = argValue('--seed');
 const width = parseInt(argValue('--width') || '1280', 10);
 const height = parseInt(argValue('--height') || '720', 10);
 
@@ -34,11 +36,20 @@ try {
   const page = await browser.newPage();
   page.on('pageerror', (e) => console.error('[pageerror]', e.message));
   await page.setViewport({ width, height, deviceScaleFactor: 1 });
-  await page.goto(`http://127.0.0.1:${port}/dataset.html?w=${width}&h=${height}`, { waitUntil: 'load', timeout: 60000 });
+  const q = new URLSearchParams({ w: String(width), h: String(height), layout: layoutArg });
+  if (seedArg) q.set('seed', seedArg);
+  await page.goto(`http://127.0.0.1:${port}/dataset.html?${q.toString()}`, { waitUntil: 'load', timeout: 60000 });
   await page.waitForFunction('window.__ready === true', { timeout: 180000 });
 
   // Lấy đúng thông số của scene (fps / độ dài loop) nếu CLI không chỉ định.
-  const timing = await page.evaluate(() => ({ fps: window.__DATASET.fps, duration: window.__DATASET.duration }));
+  const timing = await page.evaluate(() => ({
+    fps: window.__DATASET.fps,
+    duration: window.__DATASET.duration,
+    layout: window.__DATASET.layout,
+    seed: window.__DATASET.seed,
+    totalParts: window.__DATASET.totalParts,
+    manifest: window.__DATASET.manifest,
+  }));
   const fps = Number(fpsArg || timing.fps || 60);
   const duration = Number(durationArg || timing.duration || 15);
 
@@ -77,7 +88,20 @@ try {
   fs.mkdirSync(path.dirname(out), { recursive: true });
   fs.writeFileSync(
     out,
-    JSON.stringify({ video: 'data/paint_conveyor.mp4', width, height, fps, frames, preset: presetName, classCounts, items }, null, 0)
+    JSON.stringify({
+      video: 'data/paint_conveyor.mp4',
+      width,
+      height,
+      fps,
+      frames,
+      preset: presetName,
+      layout: timing.layout,
+      seed: timing.seed,
+      totalParts: timing.totalParts,
+      manifest: timing.manifest,
+      classCounts,
+      items,
+    }, null, 0)
   );
   console.log(`[label-video] done: ${frames} frames -> ${out}`);
 } finally {

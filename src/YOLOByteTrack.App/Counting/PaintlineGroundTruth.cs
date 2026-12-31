@@ -21,10 +21,11 @@ public sealed record GroundTruthSnapshot(
 /// </summary>
 public sealed partial class PaintlineGroundTruth
 {
-    private sealed class RackState(string className, double baseX)
+    private sealed class RackState(string className, double baseX, int partCount)
     {
         public string ClassName { get; } = className;
         public double BaseX { get; } = baseX;
+        public int PartCount { get; } = partCount;
         public double? PrevX { get; set; }
         public bool PendingInitialHalf { get; set; }
     }
@@ -57,7 +58,8 @@ public sealed partial class PaintlineGroundTruth
         int clusterTiers = 2,
         int clustersPerType = 2,
         double rackSpacing = 1.5,
-        double secondsPerCluster = 2.5)
+        double secondsPerCluster = 2.5,
+        int[]? rackPartCounts = null)
     {
         var names = partNames is { Length: > 0 } ? partNames : DefaultPartNames;
         _clusterSize = partsPerTier * clusterTiers;
@@ -68,12 +70,19 @@ public sealed partial class PaintlineGroundTruth
         _racks = new RackState[numClusters];
         for (int i = 0; i < numClusters; i++)
         {
-            _racks[i] = new RackState(names[i % names.Length], -_wrap / 2.0 + i * rackSpacing);
+            int count = rackPartCounts is not null && i < rackPartCounts.Length
+                ? Math.Max(0, rackPartCounts[i])
+                : _clusterSize;
+            _racks[i] = new RackState(names[i % names.Length], -_wrap / 2.0 + i * rackSpacing, count);
         }
     }
 
-    /// <summary>Đọc tham số trực tiếp từ tools/paintline3d/scene.js (single source of truth).</summary>
+    /// <summary>Đọc tham số trực tiếp từ tools/paintline3d/scene.js (single source of truth),
+    /// và tự động đọc manifest từ data/moto_irregular_labels.json khi chạy cặp video irregular.</summary>
     public static PaintlineGroundTruth LoadFromSceneOrDefault(params string?[] startDirs)
+        => LoadFromSceneOrDefault(videoPath: null, startDirs);
+
+    public static PaintlineGroundTruth LoadFromSceneOrDefault(string? videoPath, params string?[] startDirs)
     {
         var scenePath = FindSceneJs(startDirs);
         if (scenePath is null)
@@ -91,18 +100,78 @@ public sealed partial class PaintlineGroundTruth
             double secondsPerCluster = ReadConst(src, "SECONDS_PER_CLUSTER", 2.5);
 
             var names = PartNameRegex().Matches(src).Select(m => m.Groups[1].Value).ToArray();
+            int[]? rackPartCounts = null;
+            if (!string.IsNullOrWhiteSpace(videoPath) &&
+                Path.GetFileName(videoPath).Contains("irregular", StringComparison.OrdinalIgnoreCase))
+            {
+                rackPartCounts = TryLoadIrregularManifest(videoPath, startDirs);
+            }
+
             return new PaintlineGroundTruth(
                 names.Length > 0 ? names : DefaultPartNames,
                 partsPerTier,
                 clusterTiers,
                 clustersPerType,
                 rackSpacing,
-                secondsPerCluster);
+                secondsPerCluster,
+                rackPartCounts);
         }
         catch
         {
             return new PaintlineGroundTruth();
         }
+    }
+
+    private static int[]? TryLoadIrregularManifest(string videoPath, string?[] startDirs)
+    {
+        var candidates = new List<string>();
+        var videoDir = Path.GetDirectoryName(videoPath);
+        if (!string.IsNullOrWhiteSpace(videoDir))
+        {
+            candidates.Add(Path.Combine(videoDir, "moto_irregular_labels.json"));
+        }
+
+        foreach (var start in startDirs)
+        {
+            if (string.IsNullOrWhiteSpace(start)) continue;
+            var dir = new DirectoryInfo(Path.GetFullPath(start));
+            for (int depth = 0; depth < 8 && dir is not null; depth++, dir = dir.Parent)
+            {
+                candidates.Add(Path.Combine(dir.FullName, "data", "moto_irregular_labels.json"));
+            }
+        }
+
+        foreach (var path in candidates)
+        {
+            if (!File.Exists(path)) continue;
+            try
+            {
+                using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+                if (!doc.RootElement.TryGetProperty("manifest", out var manifest) ||
+                    manifest.ValueKind != System.Text.Json.JsonValueKind.Array)
+                {
+                    continue;
+                }
+
+                var counts = new List<int>();
+                foreach (var item in manifest.EnumerateArray())
+                {
+                    counts.Add(item.TryGetProperty("total", out var tot) ? tot.GetInt32() : 0);
+                }
+
+                if (counts.Count > 0)
+                {
+                    Console.WriteLine($"[INFO] GroundTruth irregular manifest: {counts.Count} giá treo, tổng {counts.Sum()} mảnh ({Path.GetFileName(path)})");
+                    return counts.ToArray();
+                }
+            }
+            catch
+            {
+                // Ignore malformed manifest and fall back to uniform cluster size.
+            }
+        }
+
+        return null;
     }
 
     public int ClusterSize => _clusterSize;
@@ -128,9 +197,9 @@ public sealed partial class PaintlineGroundTruth
             }
 
             double travel = ((t % _duration) / _duration) * _wrap;
-            int halfCluster = _clusterSize / 2;
             foreach (var rack in _racks)
             {
+                int halfCluster = rack.PartCount / 2;
                 double raw = rack.BaseX + travel + _wrap / 2.0;
                 double wrapped = ((raw % _wrap) + _wrap) % _wrap;
                 double x = wrapped - _wrap / 2.0;
@@ -138,7 +207,7 @@ public sealed partial class PaintlineGroundTruth
                 if (!_initialized)
                 {
                     // Ở t=0 trong scene.js, rack[11] (COVER_HANDLE_FRONT) nằm đúng tâm x=0 nên
-                    // nửa sau (4 linh kiện) đang nằm sau vạch và thực sự cắt qua vạch ở frame 1..12.
+                    // nửa sau đang nằm sau vạch và thực sự cắt qua vạch ở frame 1..12.
                     double zeroRaw = rack.BaseX + _wrap / 2.0;
                     double zeroWrapped = ((zeroRaw % _wrap) + _wrap) % _wrap;
                     double zeroX = zeroWrapped - _wrap / 2.0;
@@ -167,9 +236,9 @@ public sealed partial class PaintlineGroundTruth
                     && x >= 0.0
                     && Math.Abs(x - prevX) < _wrap / 2.0)
                 {
-                    _groundTruth += _clusterSize;
+                    _groundTruth += rack.PartCount;
                     _clustersPassed++;
-                    _byClass[rack.ClassName] = _byClass.GetValueOrDefault(rack.ClassName) + _clusterSize;
+                    _byClass[rack.ClassName] = _byClass.GetValueOrDefault(rack.ClassName) + rack.PartCount;
                 }
 
                 rack.PrevX = x;

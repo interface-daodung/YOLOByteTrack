@@ -28,11 +28,15 @@ public sealed record FusionClusterEvent(
 /// <summary>
 /// Hợp nhất kết quả đếm từ 2 mắt camera đối diện (Cam 1: front_line, Cam 2: front_line_close)
 /// theo từng chùm (cluster) và từng tầng (Upper/Lower).
-/// Vì 2 camera nằm đối diện qua tâm x=0 nên cùng thấy 2 linh kiện bên mép và che khuất nửa kia.
 /// - Gom các lần cắt vạch của 2 cam trong cùng cửa sổ chùm (mặc định 52/24 frame cho video 55s / 22 chùm,
 ///   và tự co giãn theo thời lượng video qua <see cref="ComputeWindowForVideo"/>).
-/// - Với mỗi tầng (Upper: y &lt; 0.5, Lower: y &gt;= 0.5): lấy max(Cam1, Cam2) để vừa chống đếm thiếu do che khuất
-///   vừa tránh đếm x2 các linh kiện mà cả 2 cam cùng nhìn thấy.
+/// - Chế độ đồng thuận (useConsensus = true, mặc định):
+///   + Khi cả 2 cam đều thấy chùm: lấy min(Cam1, Cam2) theo từng tầng để triệt tiêu cả
+///     duplicate track lẫn false-positive ghost chỉ xuất hiện trên 1 cam (hoạt động độc lập
+///     với số lượng linh kiện 0..N trên mỗi chùm).
+///   + Khi 1 cam hoàn toàn không có sự kiện trong chùm (mất tín hiệu/che khuất toàn bộ):
+///     fallback sang cam còn lại (max) để không mất cả chùm.
+/// - Chế độ hợp (useConsensus = false): lấy max(Cam1, Cam2) theo từng tầng để ưu tiên không đếm thiếu khi che khuất nặng.
 /// - Lớp của cả chùm được chốt theo đa số phiếu (majority vote) từ cả 2 cam.
 /// </summary>
 public sealed class DualCamFusionCounter
@@ -45,6 +49,7 @@ public sealed class DualCamFusionCounter
     private readonly object _gate = new();
     private long _clusterWindowFrames;
     private long _idleGapFrames;
+    private readonly bool _useConsensus;
     private readonly Dictionary<string, int> _cam1ByClass = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _cam2ByClass = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, int> _fusionByClass = new(StringComparer.OrdinalIgnoreCase);
@@ -72,9 +77,11 @@ public sealed class DualCamFusionCounter
 
     public DualCamFusionCounter(
         long clusterWindowFrames = DefaultClusterWindowFrames,
-        long idleGapFrames = DefaultIdleGapFrames)
+        long idleGapFrames = DefaultIdleGapFrames,
+        bool useConsensus = true)
     {
         ConfigureWindow(clusterWindowFrames, idleGapFrames);
+        _useConsensus = useConsensus;
     }
 
     /// <summary>
@@ -213,13 +220,25 @@ public sealed class DualCamFusionCounter
         }
     }
 
+    private int ComputeActiveFusedUnsafe()
+    {
+        int c1Cluster = _activeUpperCam1 + _activeLowerCam1;
+        int c2Cluster = _activeUpperCam2 + _activeLowerCam2;
+        if (_useConsensus && c1Cluster > 0 && c2Cluster > 0)
+        {
+            return Math.Min(_activeUpperCam1, _activeUpperCam2)
+                 + Math.Min(_activeLowerCam1, _activeLowerCam2);
+        }
+
+        return Math.Max(_activeUpperCam1, _activeUpperCam2)
+             + Math.Max(_activeLowerCam1, _activeLowerCam2);
+    }
+
     public FusionSnapshot Snapshot()
     {
         lock (_gate)
         {
-            int liveUpper = _hasActive ? Math.Max(_activeUpperCam1, _activeUpperCam2) : 0;
-            int liveLower = _hasActive ? Math.Max(_activeLowerCam1, _activeLowerCam2) : 0;
-            int liveTotal = liveUpper + liveLower;
+            int liveTotal = _hasActive ? ComputeActiveFusedUnsafe() : 0;
 
             var byClass = new Dictionary<string, int>(_fusionByClass, StringComparer.OrdinalIgnoreCase);
             if (_hasActive && liveTotal > 0)
@@ -245,7 +264,7 @@ public sealed class DualCamFusionCounter
     private FusionClusterEvent? CommitActiveUnsafe()
     {
         FusionClusterEvent? ev = null;
-        int fused = Math.Max(_activeUpperCam1, _activeUpperCam2) + Math.Max(_activeLowerCam1, _activeLowerCam2);
+        int fused = ComputeActiveFusedUnsafe();
         if (fused > 0)
         {
             _committedFusionTotal += fused;

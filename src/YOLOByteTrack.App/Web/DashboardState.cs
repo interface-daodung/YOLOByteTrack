@@ -186,7 +186,8 @@ public sealed class DashboardState
         {
             _mode = mode;
             _direction = direction;
-            if (!string.Equals(mode, "video", StringComparison.OrdinalIgnoreCase))
+            if (!string.Equals(mode, "video", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(mode, "bottle", StringComparison.OrdinalIgnoreCase))
             {
                 _frameIdx = 0;
                 _totalFrames = 0;

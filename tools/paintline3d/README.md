@@ -106,3 +106,12 @@ Dataset có 11 class theo thứ tự:
 make stream   # chỉ bật luồng RTSP
 make up       # bật luồng RTSP + app YOLOByteTrack + dashboard
 ```
+
+Render lại 2 video cho mô phỏng 2 camera RTSP đối diện (`stream_2cam_rtsp.mjs` đọc
+`data/paint_conveyor_real_cam1.mp4` + `data/paint_conveyor_real_cam2.mp4`):
+
+```powershell
+make paintline-render-2cam
+# tùy chỉnh số chunk song song hoặc tham số render:
+make paintline-render-2cam CAM_CHUNKS=4 RENDER_2CAM_ARGS="--width 1920 --height 1080 --fps 30 --speed 0.0225 --out data/paint_conveyor_real.mp4"
+```

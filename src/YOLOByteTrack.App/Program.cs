@@ -4,6 +4,7 @@ using OpenCvSharp;
 using YOLOByteTrack.App.Configuration;
 using YOLOByteTrack.App.Counting;
 using YOLOByteTrack.App.Detection;
+using YOLOByteTrack.App.Diagnostics;
 using YOLOByteTrack.App.Tracking;
 using YOLOByteTrack.App.VideoSources;
 using YOLOByteTrack.App.Visualization;
@@ -24,6 +25,11 @@ var rtspDefaultDirection = settings.Counter.Direction;
 
 bool showWindow = settings.Display.ShowWindow;
 string? requestedStartupMode = Environment.GetEnvironmentVariable("VideoSource__Mode");
+bool inspectMachine = false;
+bool runProbe = false;
+bool probeJson = false;
+int probeRuns = 8;
+string? probeModel = null;
 
 for (int i = 0; i < args.Length; i++)
 {
@@ -38,22 +44,75 @@ for (int i = 0; i < args.Length; i++)
         case "--mode" when i + 1 < args.Length:
             requestedStartupMode = args[++i].Trim().ToLowerInvariant();
             break;
+        case "--machine" or "--probe-machine":
+            inspectMachine = true;
+            break;
+        case "--probe":
+            runProbe = true;
+            break;
+        case "--probe-json":
+            runProbe = true;
+            probeJson = true;
+            break;
+        case "--probe-model" when i + 1 < args.Length:
+            probeModel = args[++i].Trim();
+            break;
+        case "--probe-runs" when i + 1 < args.Length:
+            if (int.TryParse(args[++i], out int parsedRuns))
+            {
+                probeRuns = parsedRuns;
+            }
+            break;
         case "--help" or "-h":
             Console.WriteLine("""
                 Cách dùng: YOLOByteTrack.App [--web] [--no-window] [--mode video|rtsp]
+                          YOLOByteTrack.App --machine [--probe-json]
+                          YOLOByteTrack.App --probe [--probe-model <id|file.onnx>] [--probe-runs N] [--probe-json]
 
-                  --web        bật web dashboard (MJPEG + API thống kê)
-                  --no-window  không mở cửa sổ OpenCV (dùng khi chạy như service)
-                  --mode       chọn chế độ khởi động: video (Dual MP4 đồng bộ) hoặc rtsp
+                  --web          bật web dashboard (MJPEG + API thống kê)
+                  --no-window    không mở cửa sổ OpenCV (dùng khi chạy như service)
+                  --mode         chọn chế độ khởi động: video (Dual MP4 đồng bộ) hoặc rtsp
+                  --machine      chỉ in trạng thái máy (CPU/RAM/GPU/backend) và gợi ý rồi thoát
+                  --probe        đo nhanh thời gian Detect trên từng thiết bị + quét số luồng CPU
+                  --probe-model  model dùng để đo (id trong catalog hoặc đường dẫn file .onnx)
+                  --probe-runs   số lần đo mỗi thiết bị (mặc định 8)
+                  --probe-json   in kết quả dạng JSON
 
                 Có thể ghi đè appsettings.json bằng biến môi trường, ví dụ:
                   VideoSource__Mode=video
                   VideoSource__Type=RTSP
                   VideoSource__RtspUrl=rtsp://admin:123456@192.168.1.100:554/stream
+                  Inference__Device=igpu
+                  Inference__IntraOpThreads=12
                   Dashboard__Enabled=true
                 """);
             return;
     }
+}
+
+var catalogJsonPath = ModelCatalog.FindCatalogJson(
+    AppContext.BaseDirectory,
+    Directory.GetCurrentDirectory(),
+    Path.GetDirectoryName(settings.Model.OnnxPath));
+var jsonCatalog = ModelCatalog.LoadFromJsonFile(catalogJsonPath);
+if (catalogJsonPath is not null)
+{
+    Console.WriteLine($"[INFO] Nạp danh mục model từ: {catalogJsonPath} ({jsonCatalog.Count} model)");
+}
+var catalog = jsonCatalog.Count > 0 ? jsonCatalog : ModelCatalog.Normalize(settings.Model.Catalog);
+var devices = ComputeDeviceCatalog.DetectDevices();
+
+if (inspectMachine || runProbe)
+{
+    Environment.ExitCode = MachineProbeCli.Run(
+        settings,
+        catalog,
+        devices,
+        probeModel,
+        benchmark: runProbe,
+        runs: probeRuns,
+        json: probeJson);
+    return;
 }
 
 var (cam1VideoPath, cam2VideoPath) = DualVideoFileSource.FindDefaultVideos(
@@ -61,6 +120,18 @@ var (cam1VideoPath, cam2VideoPath) = DualVideoFileSource.FindDefaultVideos(
     AppContext.BaseDirectory,
     Path.GetDirectoryName(settings.VideoSource.FilePath));
 bool dualVideoAvailable = cam1VideoPath is not null && cam2VideoPath is not null;
+
+var (bottleVideoPath, bottleLabelsPath) = BottleGroundTruth.FindDefaultFiles(
+    Directory.GetCurrentDirectory(),
+    AppContext.BaseDirectory,
+    Path.GetDirectoryName(settings.VideoSource.FilePath));
+bool bottleVideoAvailable = bottleVideoPath is not null;
+using var bottleVideo = bottleVideoAvailable ? new SingleVideoLoopSource(bottleVideoPath!) : null;
+var bottleGt = BottleGroundTruth.LoadFromLabelsOrDefault(bottleLabelsPath);
+if (bottleVideoAvailable)
+{
+    Console.WriteLine($"[INFO] Video demo chai vuông: {bottleVideoPath} (GT: {bottleGt.CountPerLoop} {bottleGt.ClassName}/vòng)");
+}
 
 string initialMode = requestedStartupMode?.Trim().ToLowerInvariant() switch
 {
@@ -82,6 +153,7 @@ DualVideoFileSource? dualVideo = dualVideoAvailable
     ? new DualVideoFileSource(cam1VideoPath!, cam2VideoPath!)
     : null;
 var paintlineGt = PaintlineGroundTruth.LoadFromSceneOrDefault(
+    videoPath: cam1VideoPath,
     Directory.GetCurrentDirectory(),
     AppContext.BaseDirectory,
     cam1VideoPath is null ? null : Path.GetDirectoryName(cam1VideoPath));
@@ -143,31 +215,24 @@ if (initialMode == "rtsp")
     Console.WriteLine($"[INFO] Đã kết nối nguồn RTSP: {videoSource.SourceName}");
 }
 
-var catalogJsonPath = ModelCatalog.FindCatalogJson(
-    AppContext.BaseDirectory,
-    Directory.GetCurrentDirectory(),
-    Path.GetDirectoryName(settings.Model.OnnxPath));
-var jsonCatalog = ModelCatalog.LoadFromJsonFile(catalogJsonPath);
-if (catalogJsonPath is not null)
-{
-    Console.WriteLine($"[INFO] Nạp danh mục model từ: {catalogJsonPath} ({jsonCatalog.Count} model)");
-}
-var catalog = jsonCatalog.Count > 0 ? jsonCatalog : ModelCatalog.Normalize(settings.Model.Catalog);
-var devices = ComputeDeviceCatalog.DetectDevices();
 Console.WriteLine($"[INFO] Backend suy luận: {ComputeDeviceCatalog.BackendName}");
 foreach (var dev in devices)
 {
     var status = dev.Available ? $"Sẵn sàng ({dev.Detail})" : $"Không khả dụng ({dev.UnavailableReason})";
     Console.WriteLine($"[INFO] Thiết bị [{dev.Label}]: {dev.Name} — {status}");
 }
-var initialDevice = ComputeDeviceCatalog.ResolveInitial(devices, RuntimeDeviceStore.Load(), settings.Model);
+var initialDevice = ComputeDeviceCatalog.ResolveInitial(devices, RuntimeDeviceStore.Load(), settings.Model, settings.Inference);
 using var detector = OpenInitialDetector(settings, catalog, initialDevice, out var initialModel);
 Console.WriteLine($"[INFO] Model: {initialModel.Name} ({initialModel.Path})");
+var effectiveInference = detector.EffectiveInference;
+Console.WriteLine($"[INFO] Cấu hình suy luận: device={(!string.IsNullOrWhiteSpace(effectiveInference.Device) ? effectiveInference.Device : "cpu")}, threads={effectiveInference.IntraOpThreads}/{effectiveInference.LogicalCores} ({effectiveInference.ThreadSource}), interOp={effectiveInference.InterOpThreads}, graph={effectiveInference.GraphOptimization}");
 Console.WriteLine($"[INFO] Đang chạy trên: {detector.ActiveDeviceId.ToUpperInvariant()} · {detector.ActiveDeviceName} ({detector.ActiveProvider})");
 
 // cam1 (front_line: z = -1.963 < 0) => PHẢI sang TRÁI (RightToLeft).
 // cam2 (front_line_close: z = +1.9 > 0) => TRÁI sang PHẢI (LeftToRight).
+// bottle_conveyor.mp4 => TRÁI sang PHẢI (LeftToRight).
 const string VideoBenchmarkDirection = "RightToLeft";
+const string BottleVideoDirection = "LeftToRight";
 const string Cam2VideoDirection = "LeftToRight";
 string activeMode = initialMode;
 bool realTimePacing = true;
@@ -193,6 +258,7 @@ var cam2CounterSettings = new CounterSettings
     LineOrientation = settings.Counter.LineOrientation,
     LinePositionRatio = settings.Counter.LinePositionRatio,
     Direction = Cam2VideoDirection,
+    MinTrackHits = settings.Counter.MinTrackHits,
     LogCsvPath = settings.Counter.LogCsvPath,
 };
 var tracker2 = new ByteTracker(settings.Tracker);
@@ -253,6 +319,10 @@ void ApplySourceState(string mode)
     {
         state.SetSource(dualVideo.SourceName, "VIDEO", settings.VideoSource.RtspUrl);
     }
+    else if (mode == "bottle" && bottleVideo is not null)
+    {
+        state.SetSource(bottleVideo.SourceName, "BOTTLE", settings.VideoSource.RtspUrl);
+    }
     else
     {
         state.SetSource(
@@ -289,6 +359,7 @@ void ResetPipelineState()
         trailStore2.Clear();
         fusionCounter.Reset();
         paintlineGt.Reset();
+        bottleGt.Reset();
         processedFrames = 0;
         skippedFrames = 0;
         sumInferMs = 0;
@@ -299,6 +370,10 @@ void ResetPipelineState()
         {
             dualVideo.ResetToStart();
             ConfigureFusionWindowForVideo();
+        }
+        else if (activeMode == "bottle" && bottleVideo is not null)
+        {
+            bottleVideo.ResetToStart();
         }
         state.Reset();
         state.SetMode(activeMode, counter.Direction);
@@ -354,6 +429,76 @@ async Task<ModeSwitchResult> SwitchModeAsync(string targetMode, bool? nextRealTi
 
         Console.WriteLine($"[INFO] Đã chuyển sang chế độ Video Benchmark đồng bộ (direction={counter.Direction}, realTimeSkip={realTimePacing})");
         return new ModeSwitchResult(true, "video", null, dualVideo.SourceName, realTimePacing);
+    }
+
+    if (mode == "bottle")
+    {
+        if (bottleVideo is null)
+        {
+            return new ModeSwitchResult(false, activeMode, "Chưa có file data/bottle_conveyor.mp4 để chạy demo chai vuông.");
+        }
+
+        string? warning = null;
+        var bottleModel = catalog.FirstOrDefault(m =>
+            m.Id.Contains("bottle", StringComparison.OrdinalIgnoreCase)
+            || m.Path.Contains("bottle", StringComparison.OrdinalIgnoreCase));
+        if (bottleModel is not null && !string.Equals(state.Snapshot().ModelId, bottleModel.Id, StringComparison.OrdinalIgnoreCase))
+        {
+            var swRes = await detector.SwitchAsync(bottleModel);
+            if (swRes.Ok)
+            {
+                state.SetModel(bottleModel.Id, bottleModel.Name);
+                Console.WriteLine($"[INFO] Tự động đổi sang model chai vuông: {bottleModel.Name}");
+            }
+            else
+            {
+                warning = $"Không nạp được model {bottleModel.Name}: {swRes.Error}";
+            }
+        }
+        else if (bottleModel is null)
+        {
+            warning = "Chưa có model yolox_tiny_bottle.onnx trong models/model.json — đang chạy với model hiện tại (chưa nhận diện đúng lớp rounded_bottle).";
+        }
+
+        lock (pipelineLock)
+        {
+            if (!bottleVideo.IsOpened && !bottleVideo.Open())
+            {
+                return new ModeSwitchResult(false, activeMode, "Không mở được file video data/bottle_conveyor.mp4.");
+            }
+
+            activeMode = "bottle";
+            if (nextRealTimePacing.HasValue)
+            {
+                realTimePacing = nextRealTimePacing.Value;
+            }
+
+            counter.SetDirection(BottleVideoDirection);
+            counter.Reset();
+            tracker.Reset();
+            trailStore.Clear();
+            counter2.Reset();
+            tracker2.Reset();
+            trailStore2.Clear();
+            fusionCounter.Reset();
+            paintlineGt.Reset();
+            bottleGt.Reset();
+            bottleVideo.ResetToStart();
+            processedFrames = 0;
+            skippedFrames = 0;
+            sumInferMs = 0;
+            runDetections = 0;
+            lastProcessedFrameIdx = -1;
+            conveyorClock.Restart();
+            state.Reset();
+            state.SetMode("bottle", counter.Direction);
+            state.SetPacingMetrics(realTimePacing, 0, 0, 0, 0);
+            ApplySourceState("bottle");
+            UpdatePingTarget("bottle");
+        }
+
+        Console.WriteLine($"[INFO] Đã chuyển sang chế độ Demo Chai Vuông (direction={counter.Direction}, GT={bottleGt.CountPerLoop}/vòng, realTimeSkip={realTimePacing})");
+        return new ModeSwitchResult(true, "bottle", null, bottleVideo.SourceName, realTimePacing, warning);
     }
 
     if (mode == "rtsp")
@@ -457,9 +602,9 @@ async Task<DetectorSwitchResult> SwitchModelAsync(string modelId)
     }
 
     state.SetModel(entry.Id, entry.Name);
-    if (!benchmarkRunner.IsRunning && string.Equals(activeMode, "video", StringComparison.OrdinalIgnoreCase))
+    if (!benchmarkRunner.IsRunning && activeMode is "video" or "bottle")
     {
-        // Đảm bảo đổi model thủ công ở chế độ Video Benchmark luôn bắt đầu lại từ frame 0 để GT và bộ đếm khớp pha 100%.
+        // Đảm bảo đổi model thủ công ở chế độ Video Benchmark / Demo Chai Vuông luôn bắt đầu lại từ frame 0 để GT và bộ đếm khớp pha 100%.
         ResetPipelineState();
     }
     try
@@ -504,7 +649,7 @@ async Task<DeviceSwitchResult> SwitchDeviceAsync(string deviceId)
         result.DeviceName ?? detector.ActiveDeviceName,
         result.Provider ?? detector.ActiveProvider);
 
-    if (!benchmarkRunner.IsRunning && string.Equals(activeMode, "video", StringComparison.OrdinalIgnoreCase))
+    if (!benchmarkRunner.IsRunning && activeMode is "video" or "bottle")
     {
         // Reset pipeline để FPS / Infer ms / GT phản ánh sạch sẽ thiết bị mới.
         ResetPipelineState();
@@ -581,10 +726,18 @@ if (settings.Dashboard.Enabled)
             dualVideoAvailable: dualVideoAvailable,
             cam1VideoPath: cam1VideoPath,
             cam2VideoPath: cam2VideoPath,
+            bottleVideoAvailable: bottleVideoAvailable,
+            bottleVideoPath: bottleVideoPath,
+            getBottleGroundTruth: () => bottleGt.Snapshot("bottle-labels"),
             benchmarkStore: benchmarkStore,
             benchmarkRunner: benchmarkRunner,
             devices: devices,
-            switchDevice: SwitchDeviceAsync);
+            switchDevice: SwitchDeviceAsync,
+            getMachineReport: () =>
+            {
+                var snap = state.Snapshot();
+                return MachineInspector.Inspect(settings, devices, snap.DeviceId, snap.DeviceProvider);
+            });
         Console.WriteLine($"[INFO] Dashboard: {dashboard.Url}");
         Console.WriteLine($"[INFO] MJPEG Cam1: {dashboard.Url.TrimEnd('/')}/stream.mjpg");
         Console.WriteLine($"[INFO] MJPEG Cam2: {dashboard.Url.TrimEnd('/')}/cam2.mjpg");
@@ -701,6 +854,38 @@ try
                 targetFrameMs = 1000.0 / videoFps;
             }
         }
+        else if (modeSnapshot == "bottle" && bottleVideo is not null)
+        {
+            double videoFps = bottleVideo.Fps > 0 ? bottleVideo.Fps : 30.0;
+            if (rtPacingSnapshot)
+            {
+                double elapsedSec;
+                lock (pipelineLock)
+                {
+                    elapsedSec = conveyorClock.Elapsed.TotalSeconds;
+                }
+
+                long targetFrameIdx = (long)Math.Floor(elapsedSec * videoFps);
+                if (!bottleVideo.TryReadAtFrame(targetFrameIdx, out var f1, out frameIdx, out loopCount, out frameSkipped))
+                {
+                    Thread.Sleep(1);
+                    continue;
+                }
+
+                frame = f1;
+            }
+            else
+            {
+                if (!bottleVideo.TryRead(out var f1, out frameIdx, out loopCount))
+                {
+                    Thread.Sleep(20);
+                    continue;
+                }
+
+                frame = f1;
+                targetFrameMs = 1000.0 / videoFps;
+            }
+        }
         else
         {
             if (!videoSource.TryReadFrame(out var f1))
@@ -746,7 +931,7 @@ try
                 sumInferMs += lastInferMs;
                 runDetections += detections.Count + (detections2?.Count ?? 0);
 
-                int frameStep = modeSnapshot == "video" && lastProcessedFrameIdx >= 0
+                int frameStep = modeSnapshot is "video" or "bottle" && lastProcessedFrameIdx >= 0
                     ? (int)Math.Clamp(frameIdx - lastProcessedFrameIdx, 1, 30)
                     : 1;
                 lastProcessedFrameIdx = frameIdx;
@@ -772,8 +957,12 @@ try
                     trailStore2.Clear();
                 }
 
-                double currentVideoFps = modeSnapshot == "video" && dualVideo is not null && dualVideo.Fps > 0 ? dualVideo.Fps : 30.0;
-                long counterFrameIdx = modeSnapshot == "video" ? frameIdx : -1;
+                double currentVideoFps = modeSnapshot == "video" && dualVideo is not null && dualVideo.Fps > 0
+                    ? dualVideo.Fps
+                    : modeSnapshot == "bottle" && bottleVideo is not null && bottleVideo.Fps > 0
+                        ? bottleVideo.Fps
+                        : 30.0;
+                long counterFrameIdx = modeSnapshot is "video" or "bottle" ? frameIdx : -1;
                 events = counter.Update(tracks, frame.Width, frame.Height, counterFrameIdx, currentVideoFps);
                 if (events.Count > 0)
                 {
@@ -823,6 +1012,16 @@ try
                     if (!rtPacingSnapshot && dualVideo.Fps > 0)
                     {
                         conveyorElapsedSec = frameIdx / dualVideo.Fps;
+                    }
+                }
+                else if (modeSnapshot == "bottle" && bottleVideo is not null)
+                {
+                    gtSnap = bottleGt.UpdateForFrame(frameIdx, bottleVideo.Fps, bottleVideo.TotalFrames);
+                    state.SetLoopProgress(gtSnap.FrameIdx, gtSnap.TotalFrames, gtSnap.LoopCount, gtSnap.SimTimeSec, gtSnap.VideoFps);
+                    state.SetGroundTruth(gtSnap.GroundTruth, gtSnap.Clusters, gtSnap.ByClass);
+                    if (!rtPacingSnapshot && bottleVideo.Fps > 0)
+                    {
+                        conveyorElapsedSec = frameIdx / bottleVideo.Fps;
                     }
                 }
 
@@ -1033,13 +1232,13 @@ static SwitchableDetector OpenInitialDetector(
     model = ModelCatalog.ResolveInitial(catalog, RuntimeModelStore.Load(), settings.Model);
     try
     {
-        return new SwitchableDetector(settings.Model, model, initialDevice);
+        return new SwitchableDetector(settings.Model, model, initialDevice, settings.Inference);
     }
     catch (Exception ex) when (model.Id != ModelCatalog.ImplicitId)
     {
         Console.Error.WriteLine($"[WARN] Không nạp được model đã lưu '{model.Name}': {ex.Message} - dùng model mặc định.");
         RuntimeModelStore.Clear();
         model = ModelCatalog.ResolveInitial(catalog, null, settings.Model);
-        return new SwitchableDetector(settings.Model, model, initialDevice);
+        return new SwitchableDetector(settings.Model, model, initialDevice, settings.Inference);
     }
 }

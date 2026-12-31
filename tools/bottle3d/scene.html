@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Rounded Bottle 3D Conveyor Studio</title>
+  <style>
+    html, body { margin: 0; padding: 0; background: #14181f; overflow: hidden; }
+    canvas { display: block; }
+  </style>
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/node_modules/three/build/three.module.js",
+      "three/addons/": "/node_modules/three/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <canvas id="c" width="1280" height="720"></canvas>
+  <script type="module">
+    import { init } from '/scene.js';
+    const params = new URLSearchParams(location.search);
+    const w = parseInt(params.get('w') || '1280', 10);
+    const h = parseInt(params.get('h') || '720', 10);
+    const canvas = document.getElementById('c');
+    canvas.width = w;
+    canvas.height = h;
+    try {
+      const app = await init(canvas, { width: w, height: h });
+      window.__APP = app;
+      window.__ready = true;
+    } catch (err) {
+      window.__initError = String(err && err.stack ? err.stack : err);
+      console.error(err);
+    }
+  </script>
+</body>
+</html>

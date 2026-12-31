@@ -8,12 +8,14 @@
 
 PS      := powershell -NoProfile -ExecutionPolicy Bypass -File
 MOTO_DATASET := 800
+CAM_CHUNKS ?= 2
+RENDER_2CAM_ARGS ?= --width 1280 --height 720 --quality ultra --ss 1.5 --finish metallic --palette cream --fps 30 --speed 0.0225 --cq 23 --out data/paint_conveyor_real.mp4
 DASHBOARD_URL ?= http://127.0.0.1:8090/
 
 .DEFAULT_GOAL := help
 .PHONY: help setup models build up down stream serve status logs web onl ip-alias ip-alias-remove \
-        paintline-view paintline-render \
-        moto-dataset train-moto label-moto-video eval-moto clean
+        paintline-view paintline-render paintline-render-2cam \
+        moto-dataset train-moto label-moto-video eval-moto clean cls
 
 help:
 	@echo.
@@ -26,11 +28,11 @@ help:
 	@echo   make onl           Public HTTPS tunnel to dashboard only (RTSP stays local)
 	@echo   make logs          Follow the app + camera logs
 	@echo.
-	@echo   make setup         Install/download everything needed (venv+hf, MediaMTX, video, models, build)
+	@echo   make setup         Reinstall libraries/tools (venv+training deps, npm, MediaMTX); does not render video
 	@echo   make models        Pull ONNX models from Hugging Face via hf CLI (scripts/models.json / HF_REPO)
 	@echo     make models ARGS="-Name yolox_s.onnx -Force"   pull one file and re-download it
 	@echo     make models ARGS="-Status"                      show which model files are present
-	@echo   make setup options: ARGS="-SkipModels -SkipVideo -SkipBuild -Training -Force"
+	@echo   make setup options: ARGS="-SkipModels -SkipBuild -Force"
 	@echo.
 	@echo   make build         Build the .NET app
 	@echo   make stream        Start only the fake RTSP camera
@@ -40,15 +42,17 @@ help:
 	@echo.
 	@echo   make paintline-view   Open 3D hanging paint-line studio to place camera
 	@echo   make paintline-render Render data/paint_conveyor.mp4 for RTSP stream
+	@echo   make paintline-render-2cam  Render data/paint_conveyor_real_cam1.mp4 + cam2.mp4 (2 RTSP streams)
 	@echo   make moto-dataset  Generate the auto-labelled 11-class moto parts dataset from the 3D models
 	@echo   make train-moto    Fine-tune YOLOX-S (11 classes) and export models/yoloSmoto.onnx
 	@echo   make label-moto-video  Auto-label every frame of data/paint_conveyor.mp4 from the 3D scene
 	@echo   make eval-moto     Score models/yoloSmoto.onnx on data/paint_conveyor.mp4
 	@echo   make clean         Remove build output and runtime state
+	@echo   make cls           Remove recreatable datasets/videos, libraries, venv and build output
 	@echo.
 
 setup:
-	$(PS) scripts/dev/setup.ps1 $(ARGS)
+	$(PS) scripts/dev/setup.ps1 -Training -SkipVideo $(ARGS)
 
 models:
 	$(PS) scripts/dev/get-models.ps1 $(ARGS)
@@ -92,6 +96,9 @@ paintline-view:
 paintline-render:
 	node tools/paintline3d/render.mjs
 
+paintline-render-2cam:
+	node tools/paintline3d/render_parallel.mjs --two-cam --chunks-per-cam $(CAM_CHUNKS) $(ARGS) $(RENDER_2CAM_ARGS)
+
 moto-dataset:
 	node tools/paintline3d/render_dataset.mjs --count $(MOTO_DATASET)
 
@@ -106,3 +113,6 @@ eval-moto:
 
 clean:
 	$(PS) scripts/dev/clean.ps1
+
+cls:
+	$(PS) scripts/dev/clean-rebuildable.ps1

@@ -130,7 +130,7 @@ public sealed class DualVideoGroundTruthTests
     [Fact]
     public void DualCamFusionCounter_MaxPerTier_PreventsDoubleCountingAndMajorityVotesClass()
     {
-        var fusion = new DualCamFusionCounter(clusterWindowFrames: 38);
+        var fusion = new DualCamFusionCounter(clusterWindowFrames: 38, useConsensus: false);
 
         // Cluster 1: Cam 1 sees 3 upper + 2 lower (misclassifies 1 as wrong class)
         fusion.AddEvent(1, 100, 0.25f, "COVER_MASK");
@@ -218,7 +218,7 @@ public sealed class DualVideoGroundTruthTests
     [Fact]
     public void DualCamFusionCounter_ClusterCommitted_FlagsMismatchesAccurately()
     {
-        var fusion = new DualCamFusionCounter(52, 24);
+        var fusion = new DualCamFusionCounter(52, 24, useConsensus: false);
         var committed = new List<FusionClusterEvent>();
         fusion.ClusterCommitted += ev => committed.Add(ev);
 
@@ -246,6 +246,50 @@ public sealed class DualVideoGroundTruthTests
         Assert.Equal(1, committed[1].UpperCam2);
         Assert.Equal(3, committed[1].FusedCount);
         Assert.Equal("COVER_BODY_RH", committed[1].WinningClass);
+    }
+
+    [Fact]
+    public void DualCamFusionCounter_ConsensusMode_RejectsSingleCamDuplicateAndGhost_WithFallback()
+    {
+        var fusion = new DualCamFusionCounter(clusterWindowFrames: 52, idleGapFrames: 24, useConsensus: true);
+
+        // Chùm 1 (giống COVER_FRONT_SHIELD irregular): Cam 1 đếm đúng 1u+1l, Cam 2 đếm thừa duplicate 2u+1l -> min = 1+1 = 2
+        fusion.AddEvent(1, 100, 0.72f, "COVER_FRONT_SHIELD");
+        fusion.AddEvent(1, 103, 0.30f, "COVER_FRONT_SHIELD");
+        fusion.AddEvent(2, 100, 0.74f, "COVER_FRONT_SHIELD");
+        fusion.AddEvent(2, 101, 0.28f, "COVER_FRONT_SHIELD"); // duplicate track
+        fusion.AddEvent(2, 104, 0.28f, "COVER_FRONT_SHIELD");
+
+        // Chùm 2 (giống COVER_SIDE_UPR_RH irregular): Cam 1 thừa ghost 4u+4l, Cam 2 đúng 3u+4l -> min = 3+4 = 7
+        fusion.AddEvent(1, 300, 0.32f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(1, 304, 0.28f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(1, 308, 0.33f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(1, 312, 0.30f, "COVER_SIDE_UPR_RH"); // ghost
+        fusion.AddEvent(1, 300, 0.73f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(1, 304, 0.64f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(1, 308, 0.75f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(1, 312, 0.66f, "COVER_SIDE_UPR_RH");
+
+        fusion.AddEvent(2, 300, 0.29f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(2, 304, 0.33f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(2, 308, 0.28f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(2, 300, 0.67f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(2, 304, 0.75f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(2, 308, 0.64f, "COVER_SIDE_UPR_RH");
+        fusion.AddEvent(2, 312, 0.73f, "COVER_SIDE_UPR_RH");
+
+        // Chùm 3 (1 cam mất tín hiệu hoàn toàn): chỉ Cam 1 thấy 2u+1l -> fallback sang Cam 1 = 3
+        fusion.AddEvent(1, 500, 0.30f, "COVER_MASK");
+        fusion.AddEvent(1, 504, 0.32f, "COVER_MASK");
+        fusion.AddEvent(1, 502, 0.70f, "COVER_MASK");
+
+        fusion.Flush();
+        var snap = fusion.Snapshot();
+        Assert.Equal(3, snap.ClustersFused);
+        Assert.Equal(2, snap.FusionByClass["COVER_FRONT_SHIELD"]);
+        Assert.Equal(7, snap.FusionByClass["COVER_SIDE_UPR_RH"]);
+        Assert.Equal(3, snap.FusionByClass["COVER_MASK"]);
+        Assert.Equal(12, snap.FusionTotal);
     }
 
     [Fact]

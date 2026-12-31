@@ -39,6 +39,8 @@
         ? params.get('postfx') === '1' || params.get('postfx') === 'true'
         : undefined,
       raytrace: params.get('rt') === '1' || params.get('rt') === 'true',
+      layout: params.get('layout') || 'standard',
+      seed: params.get('seed') ? Number(params.get('seed')) : undefined,
     });
 
     // Apply one fully specified synthetic shot, render it, and return both the
@@ -49,6 +51,10 @@
       presets: CAMERA_PRESETS,
       fps: app.fps,
       duration: app.duration,
+      layout: app.layout,
+      seed: app.seed,
+      totalParts: app.totalParts,
+      manifest: app.manifest,
       applyShot(cfg) {
         if (cfg.palette != null) {
           const key = JSON.stringify(cfg.palette);
@@ -66,11 +72,12 @@
         return { boxes, img };
       },
       // Label-only pass used to annotate the deterministic paint_conveyor.mp4.
+      // Only updates transforms (no full WebGL render needed to project 3D boxes).
       labelFrame(cfg) {
         app.setPartsVisible(cfg.showParts !== false);
         app.setCamera(cfg.camera.pos, cfg.camera.target, cfg.camera.fov);
         app.setLook(cfg.look || {});
-        app.renderAt(cfg.t);
+        app.updateAt(cfg.t);
         return app.getPartBoxes(cfg.labelFilter || {});
       },
     };

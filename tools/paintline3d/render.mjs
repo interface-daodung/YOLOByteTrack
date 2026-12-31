@@ -331,6 +331,8 @@ function buildQueryFromOptions() {
   const fps = argValue('--fps');
   const speed = argValue('--speed');
   const duration = argValue('--duration');
+  const layout = argValue('--layout');
+  const seed = argValue('--seed');
 
   const q = new URLSearchParams();
   if (preset) q.set('preset', preset);
@@ -346,6 +348,8 @@ function buildQueryFromOptions() {
   if (fps) q.set('fps', fps);
   if (speed) q.set('speed', speed);
   if (duration) q.set('duration', duration);
+  if (layout) q.set('layout', layout);
+  if (seed) q.set('seed', seed);
   q.set('w', width);
   q.set('h', height);
   return q.toString();
@@ -379,7 +383,13 @@ async function renderPass({ port, query, outVideo, previewPath, viewport }) {
       : (MAX_FRAMES ? Math.min(info.frames, startIdx + MAX_FRAMES) : info.frames);
     const totalFrames = Math.max(0, endIdx - startIdx);
     const speedStr = info.speed ? ` @ ${info.speed.toFixed(4)} m/s (${(info.speed * 60).toFixed(2)} m/min)` : '';
-    console.log(`[paintline3d] scene: frames [${startIdx}..${endIdx}) = ${totalFrames}/${info.frames} @ ${info.fps} fps (${info.duration.toFixed(2)}s)${speedStr}`);
+    const layoutStr = info.layout && info.layout !== 'standard'
+      ? ` | layout=${info.layout} seed=${info.seed} totalParts=${info.totalParts}`
+      : ` | totalParts=${info.totalParts}`;
+    console.log(`[paintline3d] scene: frames [${startIdx}..${endIdx}) = ${totalFrames}/${info.frames} @ ${info.fps} fps (${info.duration.toFixed(2)}s)${speedStr}${layoutStr}`);
+    if (info.layout === 'irregular' && Array.isArray(info.manifest)) {
+      console.log('[paintline3d] manifest:', info.manifest.map((m) => `#${m.rackIndex}:${m.classId}[${m.tierCounts.join('+')}=${m.total}]`).join(' '));
+    }
 
     const ext = PREVIEW_ONLY ? 'png' : 'jpg';
     const mime = PREVIEW_ONLY ? 'image/png' : 'image/jpeg';

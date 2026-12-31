@@ -157,9 +157,21 @@
       fps: params.get('fps') ? Number(params.get('fps')) : undefined,
       duration: params.get('duration') ? Number(params.get('duration')) : undefined,
       speed: params.get('speed') ? Number(params.get('speed')) : undefined,
+      layout: params.get('layout') || 'standard',
+      seed: params.get('seed') ? Number(params.get('seed')) : undefined,
     });
 
-    window.__SCENE = { fps: app.fps, duration: app.duration, frames: app.frames, wrap: app.wrap, speed: app.speed };
+    window.__SCENE = {
+      fps: app.fps,
+      duration: app.duration,
+      frames: app.frames,
+      wrap: app.wrap,
+      speed: app.speed,
+      layout: app.layout,
+      seed: app.seed,
+      totalParts: app.totalParts,
+      manifest: app.manifest,
+    };
     window.__renderAt = (t, fmt = 'image/png') => {
       app.renderAt(t);
       return app.canvas.toDataURL(fmt, 0.97).split(',')[1];

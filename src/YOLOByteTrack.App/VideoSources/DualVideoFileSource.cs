@@ -376,9 +376,10 @@ public sealed class DualVideoFileSource : IDisposable
 
             for (int depth = 0; depth < 8 && dir is not null; depth++, dir = dir.Parent)
             {
-                // Ưu tiên cặp video "real" (render siêu thực, khớp model ultra), rồi mới tới bản cũ.
+                // Ưu tiên cặp video irregular (số lượng/vị trí không đồng nhất), rồi tới bản real, rồi bản cũ.
                 string[][] pairs =
                 [
+                    ["paint_conveyor_irregular_cam1.mp4", "paint_conveyor_irregular_cam2.mp4"],
                     ["paint_conveyor_real_cam1.mp4", "paint_conveyor_real_cam2.mp4"],
                     ["paint_conveyor_cam1.mp4", "paint_conveyor_cam2.mp4"],
                 ];

@@ -366,7 +366,14 @@ public static class ComputeDeviceCatalog
     public static ComputeDeviceInfo ResolveInitial(
         IReadOnlyList<ComputeDeviceInfo> devices,
         string? storedId,
-        ModelSettings settings)
+        ModelSettings settings) =>
+        ResolveInitial(devices, storedId, settings, null);
+
+    public static ComputeDeviceInfo ResolveInitial(
+        IReadOnlyList<ComputeDeviceInfo> devices,
+        string? storedId,
+        ModelSettings settings,
+        InferenceSettings? inference)
     {
         ArgumentNullException.ThrowIfNull(devices);
         ArgumentNullException.ThrowIfNull(settings);
@@ -381,8 +388,9 @@ public static class ComputeDeviceCatalog
             return storedMatch;
         }
 
-        // 2. Sau đó xét cấu hình Model:Device (cpu / vga / igpu / auto).
-        var configured = NormalizeDeviceId(settings.Device);
+        // 2. Sau đó xét cấu hình Inference:Device (hoặc Model:Device cũ).
+        var effective = InferenceSettings.Resolve(settings, inference);
+        var configured = NormalizeDeviceId(effective.Device);
         if (!string.IsNullOrEmpty(configured))
         {
             if (configured == "auto")
@@ -399,15 +407,8 @@ public static class ComputeDeviceCatalog
             }
         }
 
-        // 3. Tương thích ngược với UseGpu / OpenVinoDevice cũ trong appsettings.json.
-        if (settings.UseGpu)
-        {
-            return devices.FirstOrDefault(d => d.Kind == VgaId && d.Available)
-                ?? devices.FirstOrDefault(d => d.Kind == IgpuId && d.Available)
-                ?? cpu;
-        }
-
-        if (string.Equals(settings.OpenVinoDevice?.Trim(), "GPU", StringComparison.OrdinalIgnoreCase))
+        // 3. Tương thích ngược với OpenVinoDevice=GPU (UseGpu đã được gộp thành "auto" ở trên).
+        if (string.Equals(effective.OpenVinoDevice, "GPU", StringComparison.OrdinalIgnoreCase))
         {
             return devices.FirstOrDefault(d => d.Kind == IgpuId && d.Available)
                 ?? devices.FirstOrDefault(d => d.Kind == VgaId && d.Available)

@@ -11,6 +11,7 @@ using OpenCvSharp;
 using YOLOByteTrack.App.Configuration;
 using YOLOByteTrack.App.Counting;
 using YOLOByteTrack.App.Detection;
+using YOLOByteTrack.App.Diagnostics;
 using YOLOByteTrack.App.VideoSources;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
 
@@ -28,8 +29,8 @@ public sealed record DeviceSwitchRequest(string? Id);
 /// <summary>Body của POST /api/mode để chuyển giữa Video Benchmark đồng bộ và RTSP Live.</summary>
 public sealed record ModeSwitchRequest(string? Mode, bool? RealTimePacing = null);
 
-/// <summary>Kết quả chuyển chế độ Video Benchmark / RTSP Live.</summary>
-public sealed record ModeSwitchResult(bool Ok, string Mode, string? Error = null, string? SourceName = null, bool RealTimePacing = true);
+/// <summary>Kết quả chuyển chế độ Video Benchmark / Demo Chai Vuông / RTSP Live.</summary>
+public sealed record ModeSwitchResult(bool Ok, string Mode, string? Error = null, string? SourceName = null, bool RealTimePacing = true, string? Warning = null);
 
 /// <summary>
 /// Web server nhẹ (Kestrel) phục vụ dashboard giám sát dây chuyền:
@@ -44,6 +45,7 @@ public sealed record ModeSwitchResult(bool Ok, string Mode, string? Error = null
 ///   POST /api/models    -> đổi model ONNX đang chạy (không cần khởi động lại)
 ///   GET  /api/devices   -> danh sách thiết bị tính toán (CPU / VGA / iGPU) tự phát hiện + thiết bị đang chạy
 ///   POST /api/devices   -> đổi thiết bị suy luận đang chạy (không cần khởi động lại)
+///   GET  /api/machine   -> trạng thái máy hiện tại (CPU/RAM/GPU/backend) + cấu hình suy luận + gợi ý tối ưu
 ///   GET  /api/config    -> cấu hình demo đang chạy (conf, IoU, box, tail, box bị lọc, ...)
 ///   POST /api/config    -> chỉnh cấu hình demo lúc đang chạy (chỉ gửi trường cần đổi)
 ///   POST /api/config/reset -> đưa cấu hình demo về mặc định trong appsettings.json
@@ -62,6 +64,7 @@ public sealed class DashboardServer : IAsyncDisposable
     private readonly Func<string, Task<VideoSourceSwitchResult>> _switchRtsp;
     private readonly Func<string, Task<DetectorSwitchResult>> _switchModel;
     private readonly IReadOnlyList<ModelCatalogEntry> _catalog;
+    private readonly Func<MachineReport>? _getMachineReport;
     private readonly ILogger<DashboardServer> _logger;
 
     public string Url { get; }
@@ -70,6 +73,7 @@ public sealed class DashboardServer : IAsyncDisposable
         Func<string, Task<VideoSourceSwitchResult>> switchRtsp,
         Func<string, Task<DetectorSwitchResult>> switchModel,
         IReadOnlyList<ModelCatalogEntry> catalog,
+        Func<MachineReport>? getMachineReport,
         ILogger<DashboardServer> logger, string url)
     {
         _app = app;
@@ -79,6 +83,7 @@ public sealed class DashboardServer : IAsyncDisposable
         _switchRtsp = switchRtsp;
         _switchModel = switchModel;
         _catalog = catalog;
+        _getMachineReport = getMachineReport;
         _logger = logger;
         Url = url;
     }
@@ -97,10 +102,14 @@ public sealed class DashboardServer : IAsyncDisposable
         bool dualVideoAvailable = false,
         string? cam1VideoPath = null,
         string? cam2VideoPath = null,
+        bool bottleVideoAvailable = false,
+        string? bottleVideoPath = null,
+        Func<GroundTruthSnapshot?>? getBottleGroundTruth = null,
         BenchmarkStore? benchmarkStore = null,
         BenchmarkBatchRunner? benchmarkRunner = null,
         IReadOnlyList<ComputeDeviceInfo>? devices = null,
-        Func<string, Task<DeviceSwitchResult>>? switchDevice = null)
+        Func<string, Task<DeviceSwitchResult>>? switchDevice = null,
+        Func<MachineReport>? getMachineReport = null)
     {
         string url = NormalizeUrl(settings.Url);
 
@@ -128,7 +137,7 @@ public sealed class DashboardServer : IAsyncDisposable
 
         var app = builder.Build();
         var logger = app.Services.GetRequiredService<ILogger<DashboardServer>>();
-        var server = new DashboardServer(app, state, runtime, resetCounter, switchRtsp, switchModel, catalog, logger, url);
+        var server = new DashboardServer(app, state, runtime, resetCounter, switchRtsp, switchModel, catalog, getMachineReport, logger, url);
 
         // Gắn header nhận dạng để client/script phân biệt dashboard này với server
         // khác đang chiếm cùng cổng (ví dụ llama.cpp server cũng mặc định :8080).
@@ -297,6 +306,32 @@ public sealed class DashboardServer : IAsyncDisposable
         var runner = benchmarkRunner ?? new BenchmarkBatchRunner(store);
         var deviceList = devices ?? ComputeDeviceCatalog.DetectDevices();
 
+        app.MapGet("/api/machine", () =>
+        {
+            var snap = state.Snapshot();
+            MachineReport? report = server._getMachineReport?.Invoke();
+            if (report is null)
+            {
+                return Results.Json(new { ok = false, error = "Chức năng kiểm tra máy chưa được bật." }, statusCode: 503);
+            }
+
+            return Results.Json(new
+            {
+                ok = true,
+                machine = report,
+                current = new
+                {
+                    modelId = snap.ModelId,
+                    modelName = snap.ModelName,
+                    deviceId = snap.DeviceId,
+                    deviceKind = snap.DeviceKind,
+                    deviceName = snap.DeviceName,
+                    provider = snap.DeviceProvider,
+                    backend = snap.BackendName,
+                },
+            });
+        });
+
         app.MapGet("/api/devices", () =>
         {
             var snap = state.Snapshot();
@@ -396,8 +431,10 @@ public sealed class DashboardServer : IAsyncDisposable
                 mode = snap.Mode,
                 realTimePacing = snap.RealTimePacing,
                 dualVideoAvailable,
+                bottleVideoAvailable,
                 cam1Video = cam1VideoPath is null ? null : Path.GetFileName(cam1VideoPath),
                 cam2Video = cam2VideoPath is null ? null : Path.GetFileName(cam2VideoPath),
+                bottleVideo = bottleVideoPath is null ? null : Path.GetFileName(bottleVideoPath),
                 direction = snap.Direction,
                 frameIdx = snap.FrameIdx,
                 totalFrames = snap.TotalFrames,
@@ -429,9 +466,9 @@ public sealed class DashboardServer : IAsyncDisposable
             }
 
             var requestedMode = request?.Mode?.Trim().ToLowerInvariant();
-            if (requestedMode is not ("video" or "rtsp"))
+            if (requestedMode is not ("video" or "rtsp" or "bottle"))
             {
-                return Results.BadRequest(new { ok = false, error = "Mode chỉ hỗ trợ 'video' hoặc 'rtsp'." });
+                return Results.BadRequest(new { ok = false, error = "Mode chỉ hỗ trợ 'video', 'bottle' hoặc 'rtsp'." });
             }
 
             if (runner.IsRunning)
@@ -446,7 +483,7 @@ public sealed class DashboardServer : IAsyncDisposable
                 return Results.Json(new { ok = false, error = result.Error ?? "Không thể đổi chế độ." }, statusCode: 400);
             }
 
-            return Results.Json(new { ok = true, mode = result.Mode, source = result.SourceName, realTimePacing = result.RealTimePacing });
+            return Results.Json(new { ok = true, mode = result.Mode, source = result.SourceName, realTimePacing = result.RealTimePacing, warning = result.Warning });
         });
 
         app.MapGet("/api/benchmarks", () => Results.Json(store.LoadAll()));
@@ -536,7 +573,9 @@ public sealed class DashboardServer : IAsyncDisposable
             int currentGt;
             GroundTruthSnapshot? videoGt = string.Equals(snap.Mode, "video", StringComparison.OrdinalIgnoreCase)
                 ? getVideoGroundTruth?.Invoke()
-                : null;
+                : string.Equals(snap.Mode, "bottle", StringComparison.OrdinalIgnoreCase)
+                    ? getBottleGroundTruth?.Invoke()
+                    : null;
             if (videoGt is not null)
             {
                 currentGt = videoGt.GroundTruth;
@@ -625,6 +664,27 @@ public sealed class DashboardServer : IAsyncDisposable
                         videoFps = vgt.VideoFps,
                         source = vgt.Source,
                         byClass = vgt.ByClass,
+                    });
+                }
+            }
+
+            if (string.Equals(snap.Mode, "bottle", StringComparison.OrdinalIgnoreCase) && getBottleGroundTruth is not null)
+            {
+                var bgt = getBottleGroundTruth();
+                if (bgt is not null)
+                {
+                    return Results.Json(new
+                    {
+                        groundTruth = bgt.GroundTruth,
+                        clusters = bgt.Clusters,
+                        clusterSize = bgt.ClusterSize,
+                        simTimeSec = bgt.SimTimeSec,
+                        frameIdx = bgt.FrameIdx,
+                        totalFrames = bgt.TotalFrames,
+                        loopCount = bgt.LoopCount,
+                        videoFps = bgt.VideoFps,
+                        source = bgt.Source,
+                        byClass = bgt.ByClass,
                     });
                 }
             }

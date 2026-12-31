@@ -26,16 +26,22 @@ public sealed class SwitchableDetector : IDisposable
     private readonly object _gate = new();
     private readonly SemaphoreSlim _switchLock = new(1, 1);
     private readonly ModelSettings _settings;
+    private readonly InferenceSettings _inference;
     private YoloOnnxDetector _current;
     private ModelCatalogEntry _entry;
     private ComputeDeviceInfo? _device;
 
-    public SwitchableDetector(ModelSettings settings, ModelCatalogEntry entry, ComputeDeviceInfo? device = null)
+    public SwitchableDetector(
+        ModelSettings settings,
+        ModelCatalogEntry entry,
+        ComputeDeviceInfo? device = null,
+        InferenceSettings? inference = null)
     {
         _settings = settings ?? throw new ArgumentNullException(nameof(settings));
+        _inference = inference ?? new InferenceSettings();
         _entry = entry ?? throw new ArgumentNullException(nameof(entry));
         _device = device;
-        _current = new YoloOnnxDetector(ModelCatalog.ToSettings(settings, entry), device);
+        _current = new YoloOnnxDetector(ModelCatalog.ToSettings(settings, entry), _inference, device);
     }
 
     /// <summary>Model đang chạy (id, tên, mô tả...).</summary>
@@ -94,6 +100,18 @@ public sealed class SwitchableDetector : IDisposable
             lock (_gate)
             {
                 return _current.ActiveProvider;
+            }
+        }
+    }
+
+    /// <summary>Thông số suy luận đã chuẩn hoá đang áp dụng.</summary>
+    public EffectiveInferenceSettings EffectiveInference
+    {
+        get
+        {
+            lock (_gate)
+            {
+                return _current.EffectiveInference;
             }
         }
     }
@@ -200,7 +218,7 @@ public sealed class SwitchableDetector : IDisposable
             try
             {
                 var candidateSettings = ModelCatalog.ToSettings(_settings, entry);
-                candidate = await Task.Run(() => new YoloOnnxDetector(candidateSettings, activeDevice)).ConfigureAwait(false);
+                candidate = await Task.Run(() => new YoloOnnxDetector(candidateSettings, _inference, activeDevice)).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
@@ -260,7 +278,7 @@ public sealed class SwitchableDetector : IDisposable
             try
             {
                 var candidateSettings = ModelCatalog.ToSettings(_settings, currentEntry);
-                candidate = await Task.Run(() => new YoloOnnxDetector(candidateSettings, targetDevice)).ConfigureAwait(false);
+                candidate = await Task.Run(() => new YoloOnnxDetector(candidateSettings, _inference, targetDevice)).ConfigureAwait(false);
             }
             catch (Exception ex)
             {
